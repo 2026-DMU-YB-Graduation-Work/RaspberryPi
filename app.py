@@ -1,86 +1,73 @@
-import cv2
 import json
 import time
-import threading
+import random
 import paho.mqtt.client as mqtt
-from flask import Flask, Response
-from flask_cors import CORS
-from ultralytics import YOLO
-from picamera2 import Picamera2
 
-app = Flask(__name__)
-CORS(app)
+MQTT_BROKER = "localhost" 
+MQTT_PORT = 1883
+SENSOR_TOPIC = "hexapod/ARES-TEST/sensors"
+ALERT_TOPIC = "hexapod/ARES-TEST/alert"
 
-model = YOLO('yolov8n.pt')
+client = mqtt.Client()
 
-picam2 = Picamera2()
-config = picam2.create_video_configuration(
-    main={"size": (640, 480)}
-)
-picam2.configure(config)
-picam2.start()
-
-#mqtt
-MQTT_BROKER = "localhost"
-MQTT_TOPIC_SENSORS = "ares/robot/sensors"
-mqtt_client = mqtt.Client()
-
-def on_connect(client, userdata, flags, rc):
-    print(f"MQTT 브로커 연결 성공 (결과코드: {rc})")
-
-mqtt_client.on_connect = on_connect
 try:
-    mqtt_client.connect(MQTT_BROKER, 1883, 60)
-    mqtt_client.loop_start()
-except:
-    print("MQTT does not works.")
+    client.connect(MQTT_BROKER, MQTT_PORT, 60)
+    print("MQTT 브로커 연결 성공")
+except Exception as e:
+    print(f"연결 실패: {e}")
+    exit()
 
-
-def send_fake_sensors():
-    import random
+def send_data():
     while True:
+        current_posX = round(random.uniform(0.0, 50.0), 2)
+        current_posY = round(random.uniform(0.0, 50.0), 2)
+        survival_rate = round(random.uniform(0.1, 0.95), 2) 
+
         sensor_data = {
-            "robotId": "ARES-01",
-            "gyroZ": round(random.uniform(-5, 5), 2),
-            "accelX": round(random.uniform(0, 1), 2),
-            "speed": round(random.uniform(0.5, 1.2), 2),
-            "frontDistance": random.randint(30, 200),
-            "survivalRate": round(random.uniform(0.1, 0.9), 2),
-            "batteryLevel": 85
+            "robotId": "ARES-TEST",
+            "missionId": 1, 
+            "timestamp": int(time.time() * 1000),
+            "gyro": {
+                "gyroX": round(random.uniform(-5.0, 5.0), 2),
+                "gyroY": round(random.uniform(-5.0, 5.0), 2),
+                "gyroZ": round(random.uniform(-5.0, 5.0), 2),
+                "accelX": round(random.uniform(0.0, 1.0), 2),
+                "accelY": round(random.uniform(0.0, 1.0), 2),
+                "speed": 0.5
+            },
+            "distance": {
+                "front": random.randint(30, 200)
+            },
+            "gas": {
+                "level": round(random.uniform(10.0, 20.0), 2)
+            },
+            "ai": {
+                "survivalRate": survival_rate
+            },
+            "position": {
+                "posX": current_posX,
+                "posY": current_posY,
+                "heading": 90.0
+            }
         }
         
-        
-        mqtt_client.publish(MQTT_TOPIC_SENSORS, json.dumps(sensor_data))
-        print(f"[MQTT] Sent: {sensor_data}")
-        time.sleep(1)
+        client.publish(SENSOR_TOPIC, json.dumps(sensor_data))
+        print(f"센서데이터 보냄: 위치({current_posX}, {current_posY}), 가스({sensor_data['gas']['level']})")
 
-threading.Thread(target=send_fake_sensors, daemon=True).start()
+        if survival_rate > 0.8:
+            alert_data = {
+                "robotId": "ARES-TEST",
+                "missionId": 1,
+                "timestamp": int(time.time() * 1000),
+                "survivalRate": survival_rate,
+                "posX": current_posX,
+                "posY": current_posY,
+                "heading": 90.0
+            }
+            client.publish(ALERT_TOPIC, json.dumps(alert_data))
+            print(f"생존자 발견 백엔드로 전송함. 확률: {survival_rate}")
 
-def generate_frames():
-    while True:
-        frame = picam2.capture_array()
-        frame = frame[:, :, :3]
-        frame = frame[:, :, ::-1]
-        results = model(frame, imgsz=320, conf=0.5, device='cpu', verbose=False)
-        annotated_frame = results[0].plot()
-        ret, buffer = cv2.imencode('.jpg', annotated_frame)
-        if not ret:
-            continue
-
-        frame_bytes = buffer.tobytes()
-
-        yield (b'--frame\r\n'
-               b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
-
-
-@app.route('/video_feed')
-def video_feed():
-    return Response(
-        generate_frames(),
-        mimetype='multipart/x-mixed-replace; boundary=frame'
-    )
-
+        time.sleep(1) 
 
 if __name__ == "__main__":
-    print("Flask 서버 실행 중...")
-    app.run(host='0.0.0.0', port=5000, threaded=True)
+    send_data()
