@@ -33,7 +33,9 @@ FEMUR_LEN = 65.0   # Femur 길이: Femur ~ Tibia 관절
 TIBIA_LEN = 130.0  # Tibia 길이: Tibia ~ 발끝
 
 # ─── 관절 가동 범위 (도) ───────────────────────────────────────────────────────
-COXA_MIN,  COXA_MAX  = -60,  60
+# Coxa는 다리 기준 절대 방향각이다. 실제 서보 명령은 gait.py에서
+# 다리별 기본 방향각을 뺀 상대각으로 변환한다.
+COXA_MIN,  COXA_MAX  = -180, 180
 FEMUR_MIN, FEMUR_MAX = -90,  90
 TIBIA_MIN, TIBIA_MAX = -150, 0
 
@@ -52,6 +54,9 @@ def solve(x: float, y: float, z: float) -> tuple[float, float, float] | None:
     (coxa_deg, femur_deg, tibia_deg) or None (도달 불가)
     """
 
+    if not all(math.isfinite(v) for v in (x, y, z)):
+        return None
+
     # ── 1단계: Coxa 각도 ──────────────────────────────────────────────────────
     # 수평면 기준 발끝 방향각
     coxa_deg = math.degrees(math.atan2(y, x))
@@ -62,6 +67,8 @@ def solve(x: float, y: float, z: float) -> tuple[float, float, float] | None:
 
     # Femur 관절에서 발끝까지의 직선 거리
     D = math.sqrt(horizontal**2 + z**2)
+    if D <= 1e-6:
+        return None
 
     # 도달 가능 범위 확인 (삼각형 성립 조건)
     reach_max = FEMUR_LEN + TIBIA_LEN
@@ -78,7 +85,7 @@ def solve(x: float, y: float, z: float) -> tuple[float, float, float] | None:
     # 수평선 대비 발끝 방향각
     phi = math.atan2(-z, horizontal)           # z 아래가 음수이므로 부호 반전
 
-    femur_deg = math.degrees(phi + beta)       # 위로 들어올리는 방향이 +
+    femur_deg = math.degrees(phi - beta)
 
     # ── 4단계: 코사인 법칙으로 Tibia 각도 ────────────────────────────────────
     cos_gamma = (FEMUR_LEN**2 + TIBIA_LEN**2 - D**2) / (2 * FEMUR_LEN * TIBIA_LEN)

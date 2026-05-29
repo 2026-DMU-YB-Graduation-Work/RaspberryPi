@@ -19,12 +19,13 @@ Tripod Gait 구조
 
 시리얼 통신 포맷 (라즈베리파이 → 아두이노)
 ───────────────────────────────────────────
-  한 프레임 = 18개 각도를 콤마로 구분, 마지막 줄바꿈
-  "c0,f0,t0,c1,f1,t1,c2,f2,t2,c3,f3,t3,c4,f4,t4,c5,f5,t5\n"
+  한 프레임 = JSON 한 줄
+  {"L":[[c,f,t],[c,f,t],[c,f,t]],"R":[[c,f,t],[c,f,t],[c,f,t]]}\n
 
-  인덱스 순서: leg0(LF), leg1(LM), leg2(LR), leg3(RF), leg4(RM), leg5(RR)
+  L 인덱스: LF, LM, LR / R 인덱스: RF, RM, RR
   각 다리: coxa, femur, tibia 순
   각도 단위: 도(°), 소수점 1자리
+  coxa는 다리별 기본 방향각 대비 상대각으로 전송
 
 다리 번호:
   0: LF (Left Front)    3: RF (Right Front)
@@ -32,16 +33,28 @@ Tripod Gait 구조
   2: LR (Left Rear)     5: RR (Right Rear)
 """
 
+from __future__ import annotations
+
 import time
 import math
-import serial
-import serial.tools.list_ports
-from ik import solve_all, COXA_LEN, FEMUR_LEN, TIBIA_LEN
+import json
+import os
+
+try:
+    import serial
+except ImportError:
+    serial = None
+
+try:
+    from IK import solve_all, COXA_LEN, FEMUR_LEN, TIBIA_LEN
+except ImportError:
+    from ik import solve_all, COXA_LEN, FEMUR_LEN, TIBIA_LEN
 
 # ─── 시리얼 설정 ──────────────────────────────────────────────────────────────
-SERIAL_PORT  = "/dev/ttyUSB0"   # 아두이노 연결 포트 (ls /dev/tty* 로 확인)
+SERIAL_PORT  = os.getenv("ARES_SERIAL_PORT", "/dev/ttyUSB0")
 SERIAL_BAUD  = 115200
 SERIAL_TIMEOUT = 1.0
+HANDSHAKE_TIMEOUT = 5.0
 
 # ─── 보행 파라미터 ────────────────────────────────────────────────────────────
 STEP_LENGTH  = 40.0    # 한 걸음 앞으로 이동 거리 (mm)
@@ -49,6 +62,10 @@ STEP_HEIGHT  = 30.0    # 발을 들어올리는 높이 (mm)
 BODY_HEIGHT  = 110.0   # 지면에서 몸체까지 높이 (mm)
 GAIT_SPEED   = 0.03    # 한 스텝 소요 시간 (초) — 낮을수록 빠름
 STEPS        = 8       # Swing/Stance 분할 스텝 수
+
+COXA_CMD_MIN, COXA_CMD_MAX = -60.0, 60.0
+FEMUR_CMD_MIN, FEMUR_CMD_MAX = -90.0, 90.0
+TIBIA_CMD_MIN, TIBIA_CMD_MAX = -150.0, 0.0
 
 # ─── 다리 그룹 (Tripod Gait) ─────────────────────────────────────────────────
 GROUP_A = [0, 4, 2]   # LF, RM, LR
@@ -111,30 +128,101 @@ def stance_trajectory(current: tuple, t: float, direction: float) \
 # ─── 시리얼 연결 ─────────────────────────────────────────────────────────────
 
 def connect_serial() -> serial.Serial:
+    if serial is None:
+        raise RuntimeError("pyserial이 설치되어 있지 않습니다. `pip install pyserial` 후 다시 실행하세요.")
+
     print(f"[Serial] 포트 {SERIAL_PORT} 연결 중...")
     ser = serial.Serial(SERIAL_PORT, SERIAL_BAUD, timeout=SERIAL_TIMEOUT)
     time.sleep(2.0)   # 아두이노 리셋 대기
-    print("[Serial] 연결 완료")
+    handshake(ser)
+    print("[Serial] 연결 및 핸드셰이크 완료")
     return ser
 
 
-def send_angles(ser: serial.Serial,
-                angles: list[tuple[float, float, float] | None]) -> None:
-    """
-    18개 각도를 시리얼로 전송
-    포맷: "c0,f0,t0,c1,f1,t1,...,c5,f5,t5\n"
-    None(도달 불가) 다리는 0,0,0 으로 대체
-    """
-    parts = []
-    for a in angles:
-        if a is None:
-            parts.extend(["0.0", "0.0", "0.0"])
-        else:
-            coxa, femur, tibia = a
-            parts.extend([f"{coxa:.1f}", f"{femur:.1f}", f"{tibia:.1f}"])
+def handshake(ser: serial.Serial, timeout: float = HANDSHAKE_TIMEOUT) -> None:
+    deadline = time.monotonic() + timeout
+    saw_ready = False
 
-    frame = ",".join(parts) + "\n"
+    ser.reset_input_buffer()
+    ser.reset_output_buffer()
+
+    while time.monotonic() < deadline:
+        line = ser.readline().decode("ascii", errors="ignore").strip()
+        if line:
+            print(f"[Serial] Arduino: {line}")
+            if line in ("ARES_READY", "READY"):
+                saw_ready = True
+                break
+
+    if not saw_ready:
+        raise RuntimeError("아두이노 READY 신호를 받지 못했습니다.")
+
+    ser.write(b"HELLO\n")
+    ser.flush()
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        line = ser.readline().decode("ascii", errors="ignore").strip()
+        if line:
+            print(f"[Serial] Arduino: {line}")
+            if line == "ACK:HELLO":
+                return
+
+    raise RuntimeError("아두이노 HELLO ACK를 받지 못했습니다.")
+
+
+def send_angles(ser: serial.Serial,
+                angles: list[tuple[float, float, float] | None]) -> bool:
+    """
+    Arduino/main.ino가 파싱하는 JSON 형식으로 18개 각도를 전송한다.
+    도달 불가 또는 안전 범위 밖인 프레임은 전송하지 않는다.
+    """
+    command_angles = to_servo_commands(angles)
+    if command_angles is None:
+        print("[Gait] IK 결과가 안전 범위를 벗어나 프레임 전송을 건너뜀")
+        return False
+
+    frame = json.dumps({
+        "L": [command_angles[0], command_angles[1], command_angles[2]],
+        "R": [command_angles[3], command_angles[4], command_angles[5]],
+    }, separators=(",", ":")) + "\n"
     ser.write(frame.encode("ascii"))
+    ser.flush()
+    return True
+
+
+def to_servo_commands(angles: list[tuple[float, float, float] | None]) \
+        -> list[list[float]] | None:
+    if len(angles) != 6:
+        return None
+
+    command_angles = []
+    for leg_idx, a in enumerate(angles):
+        if a is None:
+            return None
+
+        coxa_abs, femur, tibia = a
+        _, _, _, _, default_angle = LEG_CONFIG[leg_idx]
+        coxa = normalize_degrees(coxa_abs - default_angle)
+
+        if not (COXA_CMD_MIN <= coxa <= COXA_CMD_MAX):
+            return None
+        if not (FEMUR_CMD_MIN <= femur <= FEMUR_CMD_MAX):
+            return None
+        if not (TIBIA_CMD_MIN <= tibia <= TIBIA_CMD_MAX):
+            return None
+
+        command_angles.append([round(coxa, 1), round(femur, 1), round(tibia, 1)])
+
+    return command_angles
+
+
+def normalize_degrees(angle: float) -> float:
+    while angle > 180.0:
+        angle -= 360.0
+    while angle < -180.0:
+        angle += 360.0
+    return angle
 
 
 # ─── Tripod Gait 메인 루프 ────────────────────────────────────────────────────
@@ -194,7 +282,8 @@ class TripodGait:
 
             # IK 풀이 & 송신
             angles = solve_all(foot_positions)
-            send_angles(self.ser, angles)
+            if not send_angles(self.ser, angles):
+                raise RuntimeError("IK 프레임이 안전 범위를 벗어나 보행을 중단합니다.")
             time.sleep(GAIT_SPEED)
 
         # 발끝 위치 업데이트
@@ -209,7 +298,8 @@ class TripodGait:
         """모든 다리를 중립 위치로 이동 (기립 자세)"""
         targets = [neutral_foot(i) for i in range(6)]
         angles = solve_all(targets)
-        send_angles(self.ser, angles)
+        if not send_angles(self.ser, angles):
+            raise RuntimeError("기립 자세 IK 계산에 실패했습니다.")
         self.foot_pos = list(targets)
         print("[Gait] 기립 자세 완료")
 
@@ -236,7 +326,8 @@ class TripodGait:
                     foot_positions[idx] = self.foot_pos[idx]
 
                 angles = solve_all(foot_positions)
-                send_angles(self.ser, angles)
+                if not send_angles(self.ser, angles):
+                    raise RuntimeError("IK 프레임이 안전 범위를 벗어나 회전을 중단합니다.")
                 time.sleep(GAIT_SPEED)
 
             for idx in swing_group:
@@ -250,19 +341,14 @@ if __name__ == "__main__":
     gait = TripodGait(ser)
 
     try:
-        print("[Gait] 기립...")
-        gait.stand()
-        time.sleep(1.0)
-
-        print("[Gait] 전진 10보")
-        for _ in range(10):
-            gait.step(direction=1.0)
-
-        print("[Gait] 정지 → 중립")
+        print("[Gait] 진단 모드: 기립 자세만 전송합니다.")
         gait.stand()
 
     except KeyboardInterrupt:
         print("\n[Gait] 중단 → 중립 자세")
+        gait.stand()
+    except RuntimeError as e:
+        print(f"\n[Gait] 오류: {e}")
         gait.stand()
     finally:
         ser.close()

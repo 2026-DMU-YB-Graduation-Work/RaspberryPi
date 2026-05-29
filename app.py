@@ -1,5 +1,6 @@
 import cv2
 import json
+import os
 import time
 import threading
 import paho.mqtt.client as mqtt
@@ -7,6 +8,8 @@ from flask import Flask, Response
 from flask_cors import CORS
 from ultralytics import YOLO
 from picamera2 import Picamera2
+
+from gait import TripodGait, connect_serial
 
 app = Flask(__name__)
 CORS(app)
@@ -21,14 +24,136 @@ picam2.configure(config)
 picam2.start()
 
 #mqtt
-MQTT_BROKER = "localhost"
-MQTT_TOPIC_SENSORS = "ares/robot/sensors"
+MQTT_BROKER = os.getenv("ARES_MQTT_BROKER", "localhost")
+ROBOT_ID = os.getenv("ARES_ROBOT_ID", "robot-01")
+ENABLE_GAIT = os.getenv("ARES_ENABLE_GAIT", "true").lower() not in ("0", "false", "no")
+MQTT_TOPIC_SENSORS = f"hexapod/{ROBOT_ID}/sensors"
+MQTT_TOPIC_COMMANDS = f"hexapod/{ROBOT_ID}/command"
 mqtt_client = mqtt.Client()
+
+
+class RobotMotionController:
+    def __init__(self, enabled=True):
+        self.enabled = enabled
+        self.serial = None
+        self.gait = None
+        self.command = "STOP"
+        self.condition = threading.Condition()
+        self.running = False
+
+    def start(self):
+        if not self.enabled:
+            print("[Robot] 보행 제어 비활성화됨 (ARES_ENABLE_GAIT=false)")
+            return
+
+        try:
+            self.serial = connect_serial()
+            self.gait = TripodGait(self.serial)
+            self.gait.stand()
+        except Exception as exc:
+            self.enabled = False
+            print(f"[Robot] 보행 제어 초기화 실패: {exc}")
+            return
+
+        self.running = True
+        threading.Thread(target=self._run, daemon=True).start()
+        print("[Robot] 보행 제어 worker 시작")
+
+    def set_command(self, command):
+        normalized = normalize_command(command)
+        if normalized is None:
+            print(f"[Robot] 알 수 없는 명령 무시: {command}")
+            return
+
+        with self.condition:
+            self.command = normalized
+            self.condition.notify_all()
+        print(f"[Robot] 명령 설정: {normalized}")
+
+    def _run(self):
+        last_stopped = False
+        while self.running:
+            with self.condition:
+                command = self.command
+                if command == "STOP" and last_stopped:
+                    self.condition.wait()
+                    continue
+
+            try:
+                if command == "STOP":
+                    self.gait.stand()
+                    last_stopped = True
+                elif command == "WALK":
+                    self.gait.step(direction=1.0)
+                    last_stopped = False
+                elif command == "BACKWARD":
+                    self.gait.step(direction=-1.0)
+                    last_stopped = False
+                elif command == "TURN_LEFT":
+                    self.gait.turn(clockwise=False)
+                    last_stopped = False
+                elif command == "TURN_RIGHT":
+                    self.gait.turn(clockwise=True)
+                    last_stopped = False
+            except Exception as exc:
+                print(f"[Robot] 명령 실행 실패: {exc}")
+                with self.condition:
+                    self.command = "STOP"
+                last_stopped = False
+
+
+def normalize_command(command):
+    if command is None:
+        return None
+
+    value = str(command).strip().upper()
+    aliases = {
+        "FORWARD": "WALK",
+        "W": "WALK",
+        "BACK": "BACKWARD",
+        "REVERSE": "BACKWARD",
+        "S": "BACKWARD",
+        "LEFT": "TURN_LEFT",
+        "A": "TURN_LEFT",
+        "RIGHT": "TURN_RIGHT",
+        "D": "TURN_RIGHT",
+        "IDLE": "STOP",
+        "EMERGENCY_STOP": "STOP",
+    }
+    value = aliases.get(value, value)
+    return value if value in {"WALK", "BACKWARD", "TURN_LEFT", "TURN_RIGHT", "STOP"} else None
+
+
+robot_motion = RobotMotionController(enabled=ENABLE_GAIT)
+
+
+def extract_command(payload):
+    try:
+        data = json.loads(payload)
+    except json.JSONDecodeError:
+        return payload
+
+    for key in ("gait", "command", "action", "direction"):
+        if key in data:
+            return data[key]
+    return None
 
 def on_connect(client, userdata, flags, rc):
     print(f"MQTT 브로커 연결 성공 (결과코드: {rc})")
+    if rc == 0:
+        client.subscribe(MQTT_TOPIC_COMMANDS, qos=1)
+        print(f"[MQTT] Command subscribe: {MQTT_TOPIC_COMMANDS}")
+
+
+def on_message(client, userdata, msg):
+    payload = msg.payload.decode("utf-8", errors="ignore")
+    print(f"[MQTT] Received: topic={msg.topic} payload={payload}")
+
+    if msg.topic == MQTT_TOPIC_COMMANDS:
+        robot_motion.set_command(extract_command(payload))
 
 mqtt_client.on_connect = on_connect
+mqtt_client.on_message = on_message
 try:
     mqtt_client.connect(MQTT_BROKER, 1883, 60)
     mqtt_client.loop_start()
@@ -40,13 +165,33 @@ def send_fake_sensors():
     import random
     while True:
         sensor_data = {
-            "robotId": "ARES-01",
-            "gyroZ": round(random.uniform(-5, 5), 2),
-            "accelX": round(random.uniform(0, 1), 2),
-            "speed": round(random.uniform(0.5, 1.2), 2),
-            "frontDistance": random.randint(30, 200),
-            "survivalRate": round(random.uniform(0.1, 0.9), 2),
-            "batteryLevel": 85
+            "robotId": ROBOT_ID,
+            "timestamp": int(time.time() * 1000),
+            "gyro": {
+                "gyroZ": round(random.uniform(-5, 5), 2),
+                "gyroX": 0.0,
+                "gyroY": 0.0,
+                "accelX": round(random.uniform(0, 1), 2),
+                "accelY": 0.0,
+                "speed": round(random.uniform(0.5, 1.2), 2)
+            },
+            "distance": {
+                "front": random.randint(30, 200),
+                "left": random.randint(30, 200),
+                "right": random.randint(30, 200)
+            },
+            "thermal": {
+                "maxTemp": round(random.uniform(24, 38), 1)
+            },
+            "gas": {
+                "level": round(random.uniform(5, 60), 1)
+            },
+            "sound": {
+                "level": round(random.uniform(35, 80), 1)
+            },
+            "ai": {
+                "survivalRate": round(random.uniform(0.1, 0.9), 2)
+            }
         }
         
         
@@ -82,5 +227,6 @@ def video_feed():
 
 
 if __name__ == "__main__":
+    robot_motion.start()
     print("Flask 서버 실행 중...")
     app.run(host='0.0.0.0', port=5000, threaded=True)
