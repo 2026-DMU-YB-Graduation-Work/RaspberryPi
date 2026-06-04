@@ -51,7 +51,7 @@ except ImportError:
     from ik import solve_all, COXA_LEN, FEMUR_LEN, TIBIA_LEN
 
 # ─── 시리얼 설정 ──────────────────────────────────────────────────────────────
-SERIAL_PORT  = os.getenv("ARES_SERIAL_PORT", "/dev/ttyUSB0")
+SERIAL_PORT  = os.getenv("ARES_SERIAL_PORT", "/dev/ttyACM0")
 SERIAL_BAUD  = 115200
 SERIAL_TIMEOUT = 1.0
 HANDSHAKE_TIMEOUT = 5.0
