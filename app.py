@@ -27,6 +27,7 @@ picam2.start()
 MQTT_BROKER = os.getenv("ARES_MQTT_BROKER", "localhost")
 ROBOT_ID = os.getenv("ARES_ROBOT_ID", "robot-01")
 ENABLE_GAIT = os.getenv("ARES_ENABLE_GAIT", "true").lower() not in ("0", "false", "no")
+ENABLE_FAKE_SENSORS = os.getenv("ARES_FAKE_SENSORS", "false").lower() in ("1", "true", "yes")
 MQTT_TOPIC_SENSORS = f"hexapod/{ROBOT_ID}/sensors"
 MQTT_TOPIC_COMMANDS = f"hexapod/{ROBOT_ID}/command"
 mqtt_client = mqtt.Client()
@@ -127,6 +128,67 @@ def normalize_command(command):
 robot_motion = RobotMotionController(enabled=ENABLE_GAIT)
 
 
+class ArduinoSensorReceiver:
+    def __init__(self, ser):
+        self.serial = ser
+        self.running = False
+
+    def start(self):
+        if self.serial is None:
+            print("[Sensor] 아두이노 시리얼 연결이 없어 센서 수신을 시작하지 않음")
+            return
+
+        self.running = True
+        threading.Thread(target=self._run, daemon=True).start()
+        print("[Sensor] 아두이노 센서 수신 worker 시작")
+
+    def _run(self):
+        while self.running:
+            try:
+                line = self.serial.readline().decode("ascii", errors="ignore").strip()
+            except Exception as exc:
+                print(f"[Sensor] 시리얼 읽기 실패: {exc}")
+                time.sleep(1)
+                continue
+
+            if not line:
+                continue
+
+            if line.startswith("SENSOR:"):
+                self._publish_sensor_line(line[len("SENSOR:"):])
+            elif line not in {"ARES_READY", "ACK:PING", "ACK:HELLO"}:
+                print(f"[Arduino] {line}")
+
+    def _publish_sensor_line(self, payload):
+        try:
+            data = json.loads(payload)
+        except json.JSONDecodeError as exc:
+            print(f"[Sensor] JSON 파싱 실패: {exc} payload={payload}")
+            return
+
+        sensor_data = normalize_sensor_payload(data)
+        mqtt_client.publish(MQTT_TOPIC_SENSORS, json.dumps(sensor_data))
+        print(f"[MQTT] Sensor sent: {sensor_data}")
+
+
+def normalize_sensor_payload(data):
+    sensor_data = dict(data)
+    sensor_data["robotId"] = ROBOT_ID
+    sensor_data["timestamp"] = int(time.time() * 1000)
+
+    dht = sensor_data.get("dht11") or {}
+    if "thermal" not in sensor_data:
+        sensor_data["thermal"] = {"maxTemp": dht.get("temperature")}
+
+    if "sound" not in sensor_data:
+        sensor_data["sound"] = {"level": None}
+
+    if "ai" not in sensor_data:
+        sensor_data["ai"] = {"survivalRate": None}
+
+    return sensor_data
+
+
 def extract_command(payload):
     try:
         data = json.loads(payload)
@@ -199,7 +261,8 @@ def send_fake_sensors():
         print(f"[MQTT] Sent: {sensor_data}")
         time.sleep(1)
 
-threading.Thread(target=send_fake_sensors, daemon=True).start()
+if ENABLE_FAKE_SENSORS:
+    threading.Thread(target=send_fake_sensors, daemon=True).start()
 
 def generate_frames():
     while True:
@@ -228,5 +291,6 @@ def video_feed():
 
 if __name__ == "__main__":
     robot_motion.start()
+    ArduinoSensorReceiver(robot_motion.serial).start()
     print("Flask 서버 실행 중...")
     app.run(host='0.0.0.0', port=5000, threaded=True)
