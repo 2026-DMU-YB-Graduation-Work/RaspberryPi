@@ -23,14 +23,16 @@ config = picam2.create_video_configuration(
 picam2.configure(config)
 picam2.start()
 
-#mqtt
+# MQTT
 MQTT_BROKER = os.getenv("ARES_MQTT_BROKER", "localhost")
+MQTT_PORT = int(os.getenv("ARES_MQTT_PORT", "1883"))
 ROBOT_ID = os.getenv("ARES_ROBOT_ID", "robot-01")
 ENABLE_GAIT = os.getenv("ARES_ENABLE_GAIT", "true").lower() not in ("0", "false", "no")
 ENABLE_FAKE_SENSORS = os.getenv("ARES_FAKE_SENSORS", "false").lower() in ("1", "true", "yes")
 MQTT_TOPIC_SENSORS = f"hexapod/{ROBOT_ID}/sensors"
 MQTT_TOPIC_COMMANDS = f"hexapod/{ROBOT_ID}/command"
 mqtt_client = mqtt.Client()
+mqtt_connected = threading.Event()
 
 
 class RobotMotionController:
@@ -167,26 +169,37 @@ class ArduinoSensorReceiver:
             return
 
         sensor_data = normalize_sensor_payload(data)
-        mqtt_client.publish(MQTT_TOPIC_SENSORS, json.dumps(sensor_data))
-        print(f"[MQTT] Sensor sent: {sensor_data}")
+        publish_sensor_data(sensor_data)
 
 
 def normalize_sensor_payload(data):
     sensor_data = dict(data)
     sensor_data["robotId"] = ROBOT_ID
     sensor_data["timestamp"] = int(time.time() * 1000)
-
-    dht = sensor_data.get("dht11") or {}
-    if "thermal" not in sensor_data:
-        sensor_data["thermal"] = {"maxTemp": dht.get("temperature")}
-
-    if "sound" not in sensor_data:
-        sensor_data["sound"] = {"level": None}
-
     if "ai" not in sensor_data:
         sensor_data["ai"] = {"survivalRate": None}
 
     return sensor_data
+
+
+def publish_sensor_data(sensor_data):
+    if not mqtt_connected.is_set():
+        print(
+            f"[MQTT] 센서 발행 실패: 브로커 {MQTT_BROKER}:{MQTT_PORT}에 연결되지 않음"
+        )
+        return False
+
+    result = mqtt_client.publish(
+        MQTT_TOPIC_SENSORS,
+        json.dumps(sensor_data, separators=(",", ":")),
+        qos=1,
+    )
+    if result.rc != mqtt.MQTT_ERR_SUCCESS:
+        print(f"[MQTT] 센서 발행 실패: rc={result.rc}, topic={MQTT_TOPIC_SENSORS}")
+        return False
+
+    print(f"[MQTT] Sensor sent: topic={MQTT_TOPIC_SENSORS} data={sensor_data}")
+    return True
 
 
 def extract_command(payload):
@@ -201,10 +214,19 @@ def extract_command(payload):
     return None
 
 def on_connect(client, userdata, flags, rc):
-    print(f"MQTT 브로커 연결 성공 (결과코드: {rc})")
     if rc == 0:
+        mqtt_connected.set()
+        print(f"[MQTT] 브로커 연결 성공: {MQTT_BROKER}:{MQTT_PORT}")
         client.subscribe(MQTT_TOPIC_COMMANDS, qos=1)
         print(f"[MQTT] Command subscribe: {MQTT_TOPIC_COMMANDS}")
+    else:
+        mqtt_connected.clear()
+        print(f"[MQTT] 브로커 연결 실패: rc={rc}, broker={MQTT_BROKER}:{MQTT_PORT}")
+
+
+def on_disconnect(client, userdata, rc):
+    mqtt_connected.clear()
+    print(f"[MQTT] 브로커 연결 끊김: rc={rc}")
 
 
 def on_message(client, userdata, msg):
@@ -215,12 +237,14 @@ def on_message(client, userdata, msg):
         robot_motion.set_command(extract_command(payload))
 
 mqtt_client.on_connect = on_connect
+mqtt_client.on_disconnect = on_disconnect
 mqtt_client.on_message = on_message
 try:
-    mqtt_client.connect(MQTT_BROKER, 1883, 60)
+    print(f"[MQTT] 브로커 연결 시도: {MQTT_BROKER}:{MQTT_PORT}")
+    mqtt_client.connect(MQTT_BROKER, MQTT_PORT, 60)
     mqtt_client.loop_start()
-except:
-    print("MQTT does not works.")
+except Exception as exc:
+    print(f"[MQTT] 브로커 연결 예외: {MQTT_BROKER}:{MQTT_PORT} - {exc}")
 
 
 def send_fake_sensors():
@@ -257,8 +281,7 @@ def send_fake_sensors():
         }
         
         
-        mqtt_client.publish(MQTT_TOPIC_SENSORS, json.dumps(sensor_data))
-        print(f"[MQTT] Sent: {sensor_data}")
+        publish_sensor_data(sensor_data)
         time.sleep(1)
 
 if ENABLE_FAKE_SENSORS:
