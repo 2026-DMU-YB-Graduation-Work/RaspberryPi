@@ -54,7 +54,8 @@ except ImportError:
 SERIAL_PORT  = os.getenv("ARES_SERIAL_PORT", "/dev/ttyACM0")
 SERIAL_BAUD  = 115200
 SERIAL_TIMEOUT = 1.0
-HANDSHAKE_TIMEOUT = 5.0
+# MPU6050 부팅 캘리브레이션이 끝난 뒤 ARES_READY가 출력될 때까지 기다립니다.
+HANDSHAKE_TIMEOUT = float(os.getenv("ARES_HANDSHAKE_TIMEOUT", "60"))
 
 # ─── 보행 파라미터 ────────────────────────────────────────────────────────────
 STEP_LENGTH  = 40.0    # 한 걸음 앞으로 이동 거리 (mm)
@@ -133,10 +134,14 @@ def connect_serial() -> serial.Serial:
 
     print(f"[Serial] 포트 {SERIAL_PORT} 연결 중...")
     ser = serial.Serial(SERIAL_PORT, SERIAL_BAUD, timeout=SERIAL_TIMEOUT)
-    time.sleep(2.0)   # 아두이노 리셋 대기
-    handshake(ser)
-    print("[Serial] 연결 및 핸드셰이크 완료")
-    return ser
+    try:
+        time.sleep(2.0)   # 아두이노 리셋 시작 대기
+        handshake(ser)
+        print("[Serial] 연결 및 핸드셰이크 완료")
+        return ser
+    except Exception:
+        ser.close()
+        raise
 
 
 def handshake(ser: serial.Serial, timeout: float = HANDSHAKE_TIMEOUT) -> None:

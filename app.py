@@ -3,12 +3,30 @@ import json
 import os
 import time
 import threading
+from pathlib import Path
 import paho.mqtt.client as mqtt
 from flask import Flask, Response
 from flask_cors import CORS
 from picamera2 import Picamera2
 
 from gait import TripodGait, connect_serial
+
+
+def load_local_env():
+    env_path = Path(__file__).with_name("ares.env")
+    if not env_path.exists():
+        return
+
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+
+        key, value = line.split("=", 1)
+        os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
+
+
+load_local_env()
 
 app = Flask(__name__)
 CORS(app)
@@ -34,6 +52,7 @@ ENABLE_GAIT = os.getenv("ARES_ENABLE_GAIT", "true").lower() not in ("0", "false"
 ENABLE_FAKE_SENSORS = os.getenv("ARES_FAKE_SENSORS", "false").lower() in ("1", "true", "yes")
 MQTT_TOPIC_SENSORS = f"hexapod/{ROBOT_ID}/sensors"
 MQTT_TOPIC_COMMANDS = f"hexapod/{ROBOT_ID}/command"
+MQTT_TOPIC_STATUS = f"hexapod/{ROBOT_ID}/status"
 mqtt_client = mqtt.Client()
 mqtt_connected = threading.Event()
 
@@ -225,6 +244,7 @@ def on_connect(client, userdata, flags, rc):
     if rc == 0:
         mqtt_connected.set()
         print(f"[MQTT] 브로커 연결 성공: {MQTT_BROKER}:{MQTT_PORT}")
+        client.publish(MQTT_TOPIC_STATUS, '{"status":"ONLINE"}', qos=1, retain=True)
         client.subscribe(MQTT_TOPIC_COMMANDS, qos=1)
         print(f"[MQTT] Command subscribe: {MQTT_TOPIC_COMMANDS}")
     else:
@@ -244,12 +264,19 @@ def on_message(client, userdata, msg):
     if msg.topic == MQTT_TOPIC_COMMANDS:
         robot_motion.set_command(extract_command(payload))
 
+mqtt_client.will_set(
+    MQTT_TOPIC_STATUS,
+    payload='{"status":"OFFLINE"}',
+    qos=1,
+    retain=True,
+)
+mqtt_client.reconnect_delay_set(min_delay=1, max_delay=30)
 mqtt_client.on_connect = on_connect
 mqtt_client.on_disconnect = on_disconnect
 mqtt_client.on_message = on_message
 try:
     print(f"[MQTT] 브로커 연결 시도: {MQTT_BROKER}:{MQTT_PORT}")
-    mqtt_client.connect(MQTT_BROKER, MQTT_PORT, 60)
+    mqtt_client.connect_async(MQTT_BROKER, MQTT_PORT, 60)
     mqtt_client.loop_start()
 except Exception as exc:
     print(f"[MQTT] 브로커 연결 예외: {MQTT_BROKER}:{MQTT_PORT} - {exc}")
