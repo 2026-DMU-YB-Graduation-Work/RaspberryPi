@@ -187,10 +187,11 @@ class ArduinoSensorReceiver:
             if not line:
                 continue
 
-            print(f"[Serial RX] {line}")
+            print(f"[Serial RX] {line}", flush=True)
 
-            if line.startswith("SENSOR:"):
-                self._publish_sensor_line(line[len("SENSOR:"):])
+            sensor_marker = line.find("SENSOR:")
+            if sensor_marker >= 0:
+                self._publish_sensor_line(line[sensor_marker + len("SENSOR:"):])
 
     def _publish_sensor_line(self, payload):
         try:
