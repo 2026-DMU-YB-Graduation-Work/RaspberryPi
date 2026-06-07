@@ -39,6 +39,7 @@ import time
 import math
 import json
 import os
+from glob import glob
 
 try:
     import serial
@@ -51,7 +52,6 @@ except ImportError:
     from ik import solve_all, COXA_LEN, FEMUR_LEN, TIBIA_LEN
 
 # ─── 시리얼 설정 ──────────────────────────────────────────────────────────────
-SERIAL_PORT  = os.getenv("ARES_SERIAL_PORT", "/dev/ttyACM0")
 SERIAL_BAUD  = 115200
 SERIAL_TIMEOUT = 1.0
 # MPU6050 부팅 캘리브레이션이 끝난 뒤 ARES_READY가 출력될 때까지 기다립니다.
@@ -128,12 +128,44 @@ def stance_trajectory(current: tuple, t: float, direction: float) \
 
 # ─── 시리얼 연결 ─────────────────────────────────────────────────────────────
 
+def find_serial_port() -> str:
+    configured_port = os.getenv("ARES_SERIAL_PORT")
+    if configured_port:
+        if not os.path.exists(configured_port):
+            raise RuntimeError(f"설정된 시리얼 포트가 없습니다: {configured_port}")
+        return configured_port
+
+    candidates = sorted(
+        glob("/dev/serial/by-id/*")
+        + glob("/dev/ttyACM*")
+        + glob("/dev/ttyUSB*")
+    )
+    if not candidates:
+        raise RuntimeError(
+            "Arduino 시리얼 포트를 찾지 못했습니다. "
+            "USB 연결과 /dev/ttyACM* 또는 /dev/ttyUSB*를 확인하세요."
+        )
+    return candidates[0]
+
+
 def connect_serial() -> serial.Serial:
     if serial is None:
         raise RuntimeError("pyserial이 설치되어 있지 않습니다. `pip install pyserial` 후 다시 실행하세요.")
 
-    print(f"[Serial] 포트 {SERIAL_PORT} 연결 중...")
-    ser = serial.Serial(SERIAL_PORT, SERIAL_BAUD, timeout=SERIAL_TIMEOUT)
+    serial_port = find_serial_port()
+    print(f"[Serial] 포트 {serial_port} 연결 중...")
+    try:
+        ser = serial.Serial(serial_port, SERIAL_BAUD, timeout=SERIAL_TIMEOUT)
+    except PermissionError as exc:
+        raise RuntimeError(
+            f"시리얼 포트 권한이 없습니다: {serial_port}. "
+            "사용자를 dialout 그룹에 추가해야 합니다."
+        ) from exc
+    except serial.SerialException as exc:
+        raise RuntimeError(
+            f"시리얼 포트를 열 수 없습니다: {serial_port}. "
+            "Arduino IDE 시리얼 모니터 등 다른 프로그램의 점유를 확인하세요."
+        ) from exc
     try:
         time.sleep(2.0)   # 아두이노 리셋 시작 대기
         handshake(ser)

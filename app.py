@@ -9,8 +9,6 @@ from flask import Flask, Response
 from flask_cors import CORS
 from picamera2 import Picamera2
 
-from gait import TripodGait, connect_serial
-
 
 def load_local_env():
     env_path = Path(__file__).with_name("ares.env")
@@ -27,6 +25,8 @@ def load_local_env():
 
 
 load_local_env()
+
+from gait import TripodGait, connect_serial
 
 app = Flask(__name__)
 CORS(app)
