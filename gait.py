@@ -167,9 +167,8 @@ def connect_serial() -> serial.Serial:
             "Arduino IDE 시리얼 모니터 등 다른 프로그램의 점유를 확인하세요."
         ) from exc
     try:
-        time.sleep(2.0)   # 아두이노 리셋 시작 대기
-        handshake(ser)
-        print("[Serial] 연결 및 핸드셰이크 완료")
+        time.sleep(2.0)   # 포트를 열 때 발생하는 Arduino 리셋 대기
+        print("[Serial] 연결 완료, 센서 스트림 대기")
         return ser
     except Exception:
         ser.close()
