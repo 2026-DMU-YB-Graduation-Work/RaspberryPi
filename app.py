@@ -187,10 +187,10 @@ class ArduinoSensorReceiver:
             if not line:
                 continue
 
+            print(f"[Serial RX] {line}")
+
             if line.startswith("SENSOR:"):
                 self._publish_sensor_line(line[len("SENSOR:"):])
-            elif line not in {"ARES_READY", "ACK:PING", "ACK:HELLO"}:
-                print(f"[Arduino] {line}")
 
     def _publish_sensor_line(self, payload):
         try:

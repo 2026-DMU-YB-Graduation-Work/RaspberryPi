@@ -54,8 +54,6 @@ except ImportError:
 # ─── 시리얼 설정 ──────────────────────────────────────────────────────────────
 SERIAL_BAUD  = 115200
 SERIAL_TIMEOUT = 1.0
-# MPU6050 부팅 캘리브레이션이 끝난 뒤 ARES_READY가 출력될 때까지 기다립니다.
-HANDSHAKE_TIMEOUT = float(os.getenv("ARES_HANDSHAKE_TIMEOUT", "60"))
 
 # ─── 보행 파라미터 ────────────────────────────────────────────────────────────
 STEP_LENGTH  = 40.0    # 한 걸음 앞으로 이동 거리 (mm)
@@ -173,29 +171,6 @@ def connect_serial() -> serial.Serial:
     except Exception:
         ser.close()
         raise
-
-
-def handshake(ser: serial.Serial, timeout: float = HANDSHAKE_TIMEOUT) -> None:
-    deadline = time.monotonic() + timeout
-    next_hello_at = 0.0
-
-    ser.reset_output_buffer()
-
-    while time.monotonic() < deadline:
-        now = time.monotonic()
-        if now >= next_hello_at:
-            ser.write(b"HELLO\n")
-            ser.flush()
-            print("[Serial] Raspberry Pi: HELLO")
-            next_hello_at = now + 1.0
-
-        line = ser.readline().decode("ascii", errors="ignore").strip()
-        if line:
-            print(f"[Serial] Arduino: {line}")
-            if line == "ACK:HELLO":
-                return
-
-    raise RuntimeError("아두이노가 HELLO에 ACK하지 않았습니다.")
 
 
 def send_angles(ser: serial.Serial,
