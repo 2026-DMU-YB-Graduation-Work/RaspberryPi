@@ -178,34 +178,25 @@ def connect_serial() -> serial.Serial:
 
 def handshake(ser: serial.Serial, timeout: float = HANDSHAKE_TIMEOUT) -> None:
     deadline = time.monotonic() + timeout
-    saw_ready = False
+    next_hello_at = 0.0
 
-    ser.reset_input_buffer()
     ser.reset_output_buffer()
 
     while time.monotonic() < deadline:
-        line = ser.readline().decode("ascii", errors="ignore").strip()
-        if line:
-            print(f"[Serial] Arduino: {line}")
-            if line in ("ARES_READY", "READY"):
-                saw_ready = True
-                break
+        now = time.monotonic()
+        if now >= next_hello_at:
+            ser.write(b"HELLO\n")
+            ser.flush()
+            print("[Serial] Raspberry Pi: HELLO")
+            next_hello_at = now + 1.0
 
-    if not saw_ready:
-        raise RuntimeError("아두이노 READY 신호를 받지 못했습니다.")
-
-    ser.write(b"HELLO\n")
-    ser.flush()
-
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
         line = ser.readline().decode("ascii", errors="ignore").strip()
         if line:
             print(f"[Serial] Arduino: {line}")
             if line == "ACK:HELLO":
                 return
 
-    raise RuntimeError("아두이노 HELLO ACK를 받지 못했습니다.")
+    raise RuntimeError("아두이노가 HELLO에 ACK하지 않았습니다.")
 
 
 def send_angles(ser: serial.Serial,
