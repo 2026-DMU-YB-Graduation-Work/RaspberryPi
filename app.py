@@ -48,7 +48,7 @@ picam2.start()
 MQTT_BROKER = os.getenv("ARES_MQTT_BROKER", "localhost")
 MQTT_PORT = int(os.getenv("ARES_MQTT_PORT", "1883"))
 ROBOT_ID = os.getenv("ARES_ROBOT_ID", "robot-01")
-ENABLE_GAIT = os.getenv("ARES_ENABLE_GAIT", "true").lower() not in ("0", "false", "no")
+ENABLE_GAIT = os.getenv("ARES_ENABLE_GAIT", "false").lower() not in ("0", "false", "no")
 ENABLE_FAKE_SENSORS = os.getenv("ARES_FAKE_SENSORS", "false").lower() in ("1", "true", "yes")
 MQTT_TOPIC_SENSORS = f"hexapod/{ROBOT_ID}/sensors"
 MQTT_TOPIC_COMMANDS = f"hexapod/{ROBOT_ID}/command"
@@ -74,24 +74,26 @@ class RobotMotionController:
         self.running = False
 
     def start(self):
-        if not self.enabled:
-            print("[Robot] 보행 제어 비활성화됨 (ARES_ENABLE_GAIT=false)")
-            return
-
         try:
             self.serial = connect_serial()
-            self.gait = TripodGait(self.serial)
-            self.gait.stand()
         except Exception as exc:
-            self.enabled = False
-            print(f"[Robot] 보행 제어 초기화 실패: {exc}")
+            print(f"[Robot] 아두이노 시리얼 연결 실패: {exc}")
             return
 
+        if not self.enabled:
+            print("[Robot] 서기 전용 모드: Arduino standDefault 유지, 보행 명령 비활성화")
+            return
+
+        self.gait = TripodGait(self.serial)
         self.running = True
         threading.Thread(target=self._run, daemon=True).start()
         print("[Robot] 보행 제어 worker 시작")
 
     def set_command(self, command):
+        if not self.enabled:
+            print(f"[Robot] 서기 전용 모드에서 명령 무시: {command}")
+            return
+
         normalized = normalize_command(command)
         if normalized is None:
             print(f"[Robot] 알 수 없는 명령 무시: {command}")
