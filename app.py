@@ -13,7 +13,7 @@ from gait import TripodGait, connect_serial
 app = Flask(__name__)
 CORS(app)
 
-ENABLE_YOLO = os.getenv("ARES_ENABLE_YOLO", "true").lower() not in ("0", "false", "no")
+ENABLE_YOLO = os.getenv("ARES_ENABLE_YOLO", "false").lower() in ("1", "true", "yes")
 model = None
 if ENABLE_YOLO:
     from ultralytics import YOLO
@@ -36,6 +36,13 @@ MQTT_TOPIC_SENSORS = f"hexapod/{ROBOT_ID}/sensors"
 MQTT_TOPIC_COMMANDS = f"hexapod/{ROBOT_ID}/command"
 mqtt_client = mqtt.Client()
 mqtt_connected = threading.Event()
+
+if MQTT_BROKER in {"localhost", "127.0.0.1"}:
+    print(
+        "[MQTT] 경고: 브로커가 localhost로 설정됨. "
+        "Spring 백엔드와 Mosquitto가 다른 PC에 있다면 "
+        "ARES_MQTT_BROKER=<백엔드_PC_IP>로 실행해야 합니다."
+    )
 
 
 class RobotMotionController:
