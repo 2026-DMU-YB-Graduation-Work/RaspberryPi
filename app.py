@@ -6,7 +6,6 @@ import threading
 import paho.mqtt.client as mqtt
 from flask import Flask, Response
 from flask_cors import CORS
-from ultralytics import YOLO
 from picamera2 import Picamera2
 
 from gait import TripodGait, connect_serial
@@ -14,7 +13,11 @@ from gait import TripodGait, connect_serial
 app = Flask(__name__)
 CORS(app)
 
-model = YOLO('yolov8n.pt')
+ENABLE_YOLO = os.getenv("ARES_ENABLE_YOLO", "true").lower() not in ("0", "false", "no")
+model = None
+if ENABLE_YOLO:
+    from ultralytics import YOLO
+    model = YOLO('yolov8n.pt')
 
 picam2 = Picamera2()
 config = picam2.create_video_configuration(
@@ -176,8 +179,6 @@ def normalize_sensor_payload(data):
     sensor_data = dict(data)
     sensor_data["robotId"] = ROBOT_ID
     sensor_data["timestamp"] = int(time.time() * 1000)
-    if "ai" not in sensor_data:
-        sensor_data["ai"] = {"survivalRate": None}
 
     return sensor_data
 
@@ -287,29 +288,97 @@ def send_fake_sensors():
 if ENABLE_FAKE_SENSORS:
     threading.Thread(target=send_fake_sensors, daemon=True).start()
 
-def generate_frames():
-    while True:
-        frame = picam2.capture_array()
-        frame = frame[:, :, :3]
-        frame = frame[:, :, ::-1]
-        results = model(frame, imgsz=320, conf=0.5, device='cpu', verbose=False)
-        annotated_frame = results[0].plot()
-        ret, buffer = cv2.imencode('.jpg', annotated_frame)
-        if not ret:
-            continue
+class VideoStream:
+    def __init__(self):
+        self.condition = threading.Condition()
+        self.latest_frame = None
+        self.frame_id = 0
+        self.running = False
+        self.yolo_enabled = model is not None
 
-        frame_bytes = buffer.tobytes()
+    def start(self):
+        with self.condition:
+            if self.running:
+                return
+            self.running = True
+        threading.Thread(target=self._capture_loop, daemon=True).start()
+        print("[Video] 카메라/YOLO worker 시작")
 
-        yield (b'--frame\r\n'
-               b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
+    def _capture_loop(self):
+        while self.running:
+            try:
+                frame = picam2.capture_array()
+                frame = frame[:, :, :3]
+                frame = frame[:, :, ::-1]
+                annotated_frame = frame
+                if self.yolo_enabled:
+                    try:
+                        results = model(
+                            frame,
+                            imgsz=320,
+                            conf=0.5,
+                            device='cpu',
+                            verbose=False
+                        )
+                        annotated_frame = results[0].plot()
+                    except Exception as exc:
+                        self.yolo_enabled = False
+                        print(f"[Video] YOLO 비활성화 후 원본 영상 송출: {exc}")
+                encoded, buffer = cv2.imencode('.jpg', annotated_frame)
+                if not encoded:
+                    continue
+
+                with self.condition:
+                    self.latest_frame = buffer.tobytes()
+                    self.frame_id += 1
+                    self.condition.notify_all()
+            except Exception as exc:
+                print(f"[Video] 프레임 처리 실패: {exc}")
+                time.sleep(0.5)
+
+    def generate(self):
+        last_frame_id = -1
+        try:
+            while True:
+                with self.condition:
+                    self.condition.wait_for(
+                        lambda: self.latest_frame is not None
+                        and self.frame_id != last_frame_id
+                    )
+                    frame_bytes = self.latest_frame
+                    last_frame_id = self.frame_id
+
+                yield (b'--frame\r\n'
+                       b'Content-Type: image/jpeg\r\n\r\n'
+                       + frame_bytes + b'\r\n')
+        except GeneratorExit:
+            print("[Video] 클라이언트 스트림 연결 종료")
+
+
+video_stream = VideoStream()
 
 
 @app.route('/video_feed')
 def video_feed():
+    video_stream.start()
     return Response(
-        generate_frames(),
-        mimetype='multipart/x-mixed-replace; boundary=frame'
+        video_stream.generate(),
+        mimetype='multipart/x-mixed-replace; boundary=frame',
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Pragma": "no-cache",
+        }
     )
+
+
+@app.route('/health')
+def health():
+    return {
+        "status": "ok",
+        "camera": bool(getattr(picam2, "started", True)),
+        "videoWorker": video_stream.running,
+        "yolo": video_stream.yolo_enabled,
+    }
 
 
 if __name__ == "__main__":
