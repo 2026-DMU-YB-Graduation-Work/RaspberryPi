@@ -179,13 +179,6 @@ class ArduinoSensorReceiver:
             f"port={self.serial.port} baud={self.serial.baudrate}"
         )
 
-        try:
-            self.serial.write(b"PING\n")
-            self.serial.flush()
-            print("[Sensor] 연결 확인 PING 전송")
-        except Exception as exc:
-            print(f"[Sensor] PING 전송 실패: {exc}")
-
     def _run(self):
         while self.running:
             try:
