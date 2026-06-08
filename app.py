@@ -165,6 +165,7 @@ class ArduinoSensorReceiver:
     def __init__(self, ser):
         self.serial = ser
         self.running = False
+        self.last_receive_at = time.monotonic()
 
     def start(self):
         if self.serial is None:
@@ -173,17 +174,42 @@ class ArduinoSensorReceiver:
 
         self.running = True
         threading.Thread(target=self._run, daemon=True).start()
-        print("[Sensor] 아두이노 센서 수신 worker 시작")
+        print(
+            f"[Sensor] 아두이노 센서 수신 worker 시작 | "
+            f"port={self.serial.port} baud={self.serial.baudrate}"
+        )
+
+        try:
+            self.serial.write(b"PING\n")
+            self.serial.flush()
+            print("[Sensor] 연결 확인 PING 전송")
+        except Exception as exc:
+            print(f"[Sensor] PING 전송 실패: {exc}")
 
     def _run(self):
         while self.running:
             try:
-                line = self.serial.readline().decode("ascii", errors="ignore").strip()
+                raw = self.serial.read_until(b"\n")
             except Exception as exc:
                 print(f"[Sensor] 시리얼 읽기 실패: {exc}")
                 time.sleep(1)
                 continue
 
+            if not raw:
+                now = time.monotonic()
+                if now - self.last_receive_at >= 5:
+                    print(
+                        f"[Sensor] 5초 동안 수신 데이터 없음 | "
+                        f"port={self.serial.port} "
+                        f"open={self.serial.is_open} "
+                        f"waiting={self.serial.in_waiting}",
+                        flush=True,
+                    )
+                    self.last_receive_at = now
+                continue
+
+            self.last_receive_at = time.monotonic()
+            line = raw.decode("ascii", errors="replace").strip()
             if not line:
                 continue
 
