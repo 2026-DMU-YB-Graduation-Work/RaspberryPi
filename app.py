@@ -210,17 +210,60 @@ class ArduinoSensorReceiver:
 
             sensor_marker = line.find("SENSOR:")
             if sensor_marker >= 0:
-                self._publish_sensor_line(line[sensor_marker + len("SENSOR:"):])
+                payload = extract_first_json_object(
+                    line[sensor_marker + len("SENSOR:"):]
+                )
+                if payload is None:
+                    print(f"[Sensor] SENSOR payload에서 JSON 객체를 찾지 못함: {line!r}")
+                    continue
+                self._publish_sensor_line(payload)
 
     def _publish_sensor_line(self, payload):
         try:
             data = json.loads(payload)
         except json.JSONDecodeError as exc:
-            print(f"[Sensor] JSON 파싱 실패: {exc} payload={payload}")
+            print(f"[Sensor] JSON 파싱 실패: {exc} payload={payload!r}")
             return
 
         sensor_data = normalize_sensor_payload(data)
         publish_sensor_data(sensor_data)
+
+
+def extract_first_json_object(text):
+    start = text.find("{")
+    if start < 0:
+        return None
+
+    depth = 0
+    in_string = False
+    escape = False
+
+    for index in range(start, len(text)):
+        char = text[index]
+
+        if escape:
+            escape = False
+            continue
+
+        if char == "\\" and in_string:
+            escape = True
+            continue
+
+        if char == '"':
+            in_string = not in_string
+            continue
+
+        if in_string:
+            continue
+
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start:index + 1]
+
+    return None
 
 
 def normalize_sensor_payload(data):
