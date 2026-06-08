@@ -167,6 +167,7 @@ class ArduinoSensorReceiver:
         self.running = False
         self.last_receive_at = time.monotonic()
         self.pending_sensor_payload = ""
+        self.pending_sensor_active = False
 
     def start(self):
         if self.serial is None:
@@ -212,7 +213,8 @@ class ArduinoSensorReceiver:
             sensor_marker = line.find("SENSOR:")
             if sensor_marker >= 0:
                 self.pending_sensor_payload = line[sensor_marker + len("SENSOR:"):]
-            elif self.pending_sensor_payload:
+                self.pending_sensor_active = True
+            elif self.pending_sensor_active:
                 self.pending_sensor_payload += line
             else:
                 continue
@@ -226,9 +228,11 @@ class ArduinoSensorReceiver:
                 if len(self.pending_sensor_payload) > 512:
                     print("[Sensor] SENSOR payload 버퍼 초과, 폐기")
                     self.pending_sensor_payload = ""
+                    self.pending_sensor_active = False
                 continue
 
             self.pending_sensor_payload = ""
+            self.pending_sensor_active = False
             self._publish_sensor_line(payload)
 
     def _publish_sensor_line(self, payload):
