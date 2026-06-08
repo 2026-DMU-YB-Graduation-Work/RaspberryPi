@@ -166,6 +166,7 @@ class ArduinoSensorReceiver:
         self.serial = ser
         self.running = False
         self.last_receive_at = time.monotonic()
+        self.pending_sensor_payload = ""
 
     def start(self):
         if self.serial is None:
@@ -210,13 +211,25 @@ class ArduinoSensorReceiver:
 
             sensor_marker = line.find("SENSOR:")
             if sensor_marker >= 0:
-                payload = extract_first_json_object(
-                    line[sensor_marker + len("SENSOR:"):]
+                self.pending_sensor_payload = line[sensor_marker + len("SENSOR:"):]
+            elif self.pending_sensor_payload:
+                self.pending_sensor_payload += line
+            else:
+                continue
+
+            payload = extract_first_json_object(self.pending_sensor_payload)
+            if payload is None:
+                print(
+                    "[Sensor] SENSOR payload 대기 중: "
+                    f"{self.pending_sensor_payload!r}"
                 )
-                if payload is None:
-                    print(f"[Sensor] SENSOR payload에서 JSON 객체를 찾지 못함: {line!r}")
-                    continue
-                self._publish_sensor_line(payload)
+                if len(self.pending_sensor_payload) > 512:
+                    print("[Sensor] SENSOR payload 버퍼 초과, 폐기")
+                    self.pending_sensor_payload = ""
+                continue
+
+            self.pending_sensor_payload = ""
+            self._publish_sensor_line(payload)
 
     def _publish_sensor_line(self, payload):
         try:
