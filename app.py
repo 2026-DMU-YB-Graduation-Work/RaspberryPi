@@ -26,7 +26,7 @@ def load_local_env():
 
 load_local_env()
 
-from gait import TripodGait, connect_serial
+from gait import FrameAckTracker, TripodGait, connect_serial
 
 app = Flask(__name__)
 CORS(app)
@@ -65,13 +65,16 @@ if MQTT_BROKER in {"localhost", "127.0.0.1"}:
 
 
 class RobotMotionController:
-    def __init__(self, enabled=True):
+    def __init__(self, ack_tracker, enabled=True):
+        self.ack_tracker = ack_tracker
         self.enabled = enabled
         self.serial = None
         self.gait = None
         self.command = "STOP"
+        self.command_version = 0
         self.condition = threading.Condition()
         self.running = False
+        self.worker_started = False
 
     def start(self):
         try:
@@ -84,8 +87,13 @@ class RobotMotionController:
             print("[Robot] 서기 전용 모드: Arduino standDefault 유지, 보행 명령 비활성화")
             return
 
-        self.gait = TripodGait(self.serial)
+        self.gait = TripodGait(self.serial, self.ack_tracker.wait)
+
+    def start_worker(self):
+        if not self.enabled or self.gait is None or self.worker_started:
+            return
         self.running = True
+        self.worker_started = True
         threading.Thread(target=self._run, daemon=True).start()
         print("[Robot] 보행 제어 worker 시작")
 
@@ -101,38 +109,46 @@ class RobotMotionController:
 
         with self.condition:
             self.command = normalized
+            self.command_version += 1
             self.condition.notify_all()
         print(f"[Robot] 명령 설정: {normalized}")
+
+    def _command_changed(self, version):
+        with self.condition:
+            return self.command_version != version
 
     def _run(self):
         last_stopped = False
         while self.running:
             with self.condition:
                 command = self.command
+                version = self.command_version
                 if command == "STOP" and last_stopped:
                     self.condition.wait()
                     continue
 
             try:
+                cancelled = lambda: self._command_changed(version)
                 if command == "STOP":
-                    self.gait.stand()
-                    last_stopped = True
+                    last_stopped = self.gait.stand(cancelled)
                 elif command == "WALK":
-                    self.gait.step(direction=1.0)
+                    self.gait.step(direction=1.0, stop_requested=cancelled)
                     last_stopped = False
                 elif command == "BACKWARD":
-                    self.gait.step(direction=-1.0)
+                    self.gait.step(direction=-1.0, stop_requested=cancelled)
                     last_stopped = False
                 elif command == "TURN_LEFT":
-                    self.gait.turn(clockwise=False)
+                    self.gait.turn(clockwise=False, stop_requested=cancelled)
                     last_stopped = False
                 elif command == "TURN_RIGHT":
-                    self.gait.turn(clockwise=True)
+                    self.gait.turn(clockwise=True, stop_requested=cancelled)
                     last_stopped = False
             except Exception as exc:
                 print(f"[Robot] 명령 실행 실패: {exc}")
                 with self.condition:
                     self.command = "STOP"
+                    self.command_version += 1
+                    self.condition.notify_all()
                 last_stopped = False
 
 
@@ -158,12 +174,14 @@ def normalize_command(command):
     return value if value in {"WALK", "BACKWARD", "TURN_LEFT", "TURN_RIGHT", "STOP"} else None
 
 
-robot_motion = RobotMotionController(enabled=ENABLE_GAIT)
+frame_ack_tracker = FrameAckTracker()
+robot_motion = RobotMotionController(frame_ack_tracker, enabled=ENABLE_GAIT)
 
 
 class ArduinoSensorReceiver:
-    def __init__(self, ser):
+    def __init__(self, ser, ack_tracker):
         self.serial = ser
+        self.ack_tracker = ack_tracker
         self.running = False
         self.last_receive_at = time.monotonic()
         self.pending_sensor_payload = ""
@@ -175,6 +193,7 @@ class ArduinoSensorReceiver:
             return
 
         self.running = True
+        self.ack_tracker.enable()
         threading.Thread(target=self._run, daemon=True).start()
         print(
             f"[Sensor] 아두이노 센서 수신 worker 시작 | "
@@ -208,6 +227,8 @@ class ArduinoSensorReceiver:
             if not line:
                 continue
 
+            if self.ack_tracker.feed_line(line):
+                continue
             print(f"[Serial RX] {line}", flush=True)
 
             sensor_marker = line.find("SENSOR:")
@@ -499,6 +520,7 @@ def health():
 
 if __name__ == "__main__":
     robot_motion.start()
-    ArduinoSensorReceiver(robot_motion.serial).start()
+    ArduinoSensorReceiver(robot_motion.serial, frame_ack_tracker).start()
+    robot_motion.start_worker()
     print("Flask 서버 실행 중...")
     app.run(host='0.0.0.0', port=5000, threaded=True)

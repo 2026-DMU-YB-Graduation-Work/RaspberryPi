@@ -28,9 +28,10 @@ ik.py - 6족 보행 로봇 역기구학 (Inverse Kinematics)
 import math
 
 # ─── 링크 길이 설정 (mm) ───────────────────────────────────────────────────────
-COXA_LEN  = 50.0   # Coxa 길이: 몸체 ~ Femur 관절
-FEMUR_LEN = 65.0   # Femur 길이: Femur ~ Tibia 관절
-TIBIA_LEN = 130.0  # Tibia 길이: Tibia ~ 발끝
+# Antdroid 원본 Configuration.h의 관절축 중심 간 길이.
+COXA_LEN  = 54.0   # Coxa 길이: 몸체 ~ Femur 관절
+FEMUR_LEN = 70.0   # Femur 길이: Femur ~ Tibia 관절
+TIBIA_LEN = 155.0  # Tibia 길이: Tibia ~ 발끝
 
 # ─── 관절 가동 범위 (도) ───────────────────────────────────────────────────────
 # Coxa는 다리 기준 절대 방향각이다. 실제 서보 명령은 gait.py에서
