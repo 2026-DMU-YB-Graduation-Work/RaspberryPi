@@ -1,0 +1,7 @@
+Flask==3.1.1
+numpy==2.2.6
+opencv-python-headless==4.11.0.86
+paho-mqtt==2.1.0
+pyserial==3.5
+ultralytics==8.3.159
+# picamera2는 Raspberry Pi OS 패키지(python3-picamera2)로 설치한다.

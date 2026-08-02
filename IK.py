@@ -37,8 +37,9 @@ TIBIA_LEN = 155.0  # Tibia 길이: Tibia ~ 발끝
 # Coxa는 다리 기준 절대 방향각이다. 실제 서보 명령은 gait.py에서
 # 다리별 기본 방향각을 뺀 상대각으로 변환한다.
 COXA_MIN,  COXA_MAX  = -180, 180
-FEMUR_MIN, FEMUR_MAX = -90,  90
-TIBIA_MIN, TIBIA_MAX = -150, 0
+# Antdroid 원본의 좌우 부호 변환 전 기하학적 범위.
+FEMUR_MIN, FEMUR_MAX = -100, 10
+TIBIA_MIN, TIBIA_MAX = -175, -5
 
 
 def solve(x: float, y: float, z: float) -> tuple[float, float, float] | None:
@@ -94,9 +95,12 @@ def solve(x: float, y: float, z: float) -> tuple[float, float, float] | None:
     tibia_deg = math.degrees(math.acos(cos_gamma)) - 180  # 펼침이 0°
 
     # ── 5단계: 가동 범위 확인 ────────────────────────────────────────────────
-    if not (COXA_MIN  <= coxa_deg  <= COXA_MAX):  return None
-    if not (FEMUR_MIN <= femur_deg <= FEMUR_MAX):  return None
-    if not (TIBIA_MIN <= tibia_deg <= TIBIA_MAX):  return None
+    if not COXA_MIN <= coxa_deg <= COXA_MAX:
+        return None
+    if not FEMUR_MIN <= femur_deg <= FEMUR_MAX:
+        return None
+    if not TIBIA_MIN <= tibia_deg <= TIBIA_MAX:
+        return None
 
     return round(coxa_deg, 2), round(femur_deg, 2), round(tibia_deg, 2)
 

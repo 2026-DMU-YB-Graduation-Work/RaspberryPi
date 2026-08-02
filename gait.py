@@ -48,23 +48,21 @@ try:
 except ImportError:
     serial = None
 
-try:
-    from IK import solve_all, COXA_LEN, FEMUR_LEN, TIBIA_LEN
-except ImportError:
-    try:
-        from ik import solve_all, COXA_LEN, FEMUR_LEN, TIBIA_LEN
-    except ImportError:
-        from .IK import solve_all, COXA_LEN, FEMUR_LEN, TIBIA_LEN
+if __package__:
+    # pylint: disable-next=relative-beyond-top-level
+    from .IK import solve_all
+else:
+    from IK import solve_all
 
 # ─── 시리얼 설정 ──────────────────────────────────────────────────────────────
 SERIAL_BAUD  = 115200
 SERIAL_TIMEOUT = 1.0
 
 # ─── 보행 파라미터 ────────────────────────────────────────────────────────────
-STEP_LENGTH  = 40.0    # 한 걸음 앞으로 이동 거리 (mm)
-STEP_HEIGHT  = 25.0    # 발을 들어올리는 높이 (mm)
-BODY_HEIGHT  = 110.0   # 지면에서 몸체까지 높이 (mm)
-FOOT_DISTANCE = 120.0  # Coxa 관절 기준 기본 발끝 수평 거리 (mm)
+STEP_LENGTH  = 40.0    # Antdroid 기본 step=20의 rear↔front 전체 거리 (mm)
+STEP_HEIGHT  = 30.0    # Antdroid Configuration.h의 Gap (mm)
+BODY_HEIGHT  = 110.0   # Antdroid Configuration.h의 FootHeight 절댓값 (mm)
+FOOT_DISTANCE = 120.0  # Antdroid Configuration.h의 FootDistance (mm)
 GAIT_SPEED   = 0.03    # 프레임 최소 주기 (초)
 STEPS        = 12      # Swing/Stance 분할 프레임 수
 STAND_STEPS  = 12      # 현재 자세에서 중립 자세까지의 보간 프레임 수
@@ -72,9 +70,10 @@ TURN_ANGLE_DEG = 10.0  # 한 회전 사이클의 발끝 목표 각도
 MAX_JOINT_SPEED_DEG_S = 240.0
 FRAME_ACK_TIMEOUT = 0.25
 
-COXA_CMD_MIN, COXA_CMD_MAX = -60.0, 60.0
-FEMUR_CMD_MIN, FEMUR_CMD_MAX = -90.0, 90.0
-TIBIA_CMD_MIN, TIBIA_CMD_MAX = -150.0, 0.0
+COXA_CMD_MIN, COXA_CMD_MAX = -45.0, 45.0
+LEFT_FEMUR_CMD_MIN, LEFT_FEMUR_CMD_MAX = -100.0, 10.0
+RIGHT_FEMUR_CMD_MIN, RIGHT_FEMUR_CMD_MAX = -10.0, 100.0
+TIBIA_CMD_MIN, TIBIA_CMD_MAX = -85.0, 85.0
 
 # ─── 다리 그룹 (Tripod Gait) ─────────────────────────────────────────────────
 GROUP_A = [0, 4, 2]   # LF, RM, LR
@@ -106,28 +105,51 @@ def neutral_foot(leg_idx: int) -> tuple[float, float, float]:
     return x, y, z
 
 
-# ─── Swing 궤적: 포물선 보간 ─────────────────────────────────────────────────
+# ─── Swing 궤적: 들어올림 → 전진 → 내려놓기 ─────────────────────────────────
+
+def minimum_jerk_progress(t: float) -> float:
+    """위치·속도·가속도가 구간 경계에서 연속인 최소-jer크 보간."""
+    t = max(0.0, min(1.0, t))
+    return t * t * t * (10.0 + t * (-15.0 + 6.0 * t))
+
 
 def smooth_progress(t: float) -> float:
-    """출발/도착 속도가 0이 되는 cosine S-curve."""
-    t = max(0.0, min(1.0, t))
-    return 0.5 - 0.5 * math.cos(math.pi * t)
+    """기존 공개 함수명으로 최소-jer크 보간을 제공한다."""
+    return minimum_jerk_progress(t)
 
-def swing_trajectory(start: tuple, end: tuple, t: float) \
+def swing_trajectory(start: tuple, end: tuple, t: float,
+                     transfer: tuple | None = None) \
         -> tuple[float, float, float]:
     """
-    t ∈ [0, 1]: 0 = 출발, 1 = 도착
-    x, y는 선형 보간, z는 포물선(sin)으로 들어올림
+    Antdroid antfirm의 transfer 궤적.
+
+    전반부에는 현재 위치에서 중립 XY로 이동하며 Gap만큼 들고, 후반부에는
+    중립 XY에서 목표 위치로 이동하며 내려놓는다. 첫 시작에서는 start와
+    transfer가 같으므로 제자리에서 수직으로 들린다.
     """
-    progress = smooth_progress(t)
-    x = start[0] + (end[0] - start[0]) * progress
-    y = start[1] + (end[1] - start[1]) * progress
-    baseline_z = start[2] + (end[2] - start[2]) * progress
-    # 명령 전환으로 시작점이 이미 떠 있어도 STEP_HEIGHT가 중첩되지 않는다.
     clearance_z = max(start[2], end[2], -BODY_HEIGHT + STEP_HEIGHT)
-    z = baseline_z + max(0.0, clearance_z - baseline_z) \
-        * math.sin(math.pi * progress)
-    return x, y, z
+    if transfer is None:
+        transfer = (
+            (start[0] + end[0]) * 0.5,
+            (start[1] + end[1]) * 0.5,
+            clearance_z,
+        )
+    transfer_x, transfer_y = transfer[0], transfer[1]
+
+    if t <= 0.5:
+        progress = smooth_progress(t * 2.0)
+        return (
+            start[0] + (transfer_x - start[0]) * progress,
+            start[1] + (transfer_y - start[1]) * progress,
+            start[2] + (clearance_z - start[2]) * progress,
+        )
+
+    progress = smooth_progress((t - 0.5) * 2.0)
+    return (
+        transfer_x + (end[0] - transfer_x) * progress,
+        transfer_y + (end[1] - transfer_y) * progress,
+        clearance_z + (end[2] - clearance_z) * progress,
+    )
 
 
 # ─── Stance 궤적: 지면 밀기 ─────────────────────────────────────────────────
@@ -142,6 +164,12 @@ def stance_trajectory(start: tuple, end: tuple, t: float) \
     y = start[1] + (end[1] - start[1]) * progress
     z = start[2] + (end[2] - start[2]) * progress
     return x, y, z
+
+
+def support_trajectory(start: tuple, end: tuple, t: float) \
+        -> tuple[float, float, float]:
+    """전체 반주기 동안 지지발이 일정한 최소-jer크 진행률로 바닥을 민다."""
+    return stance_trajectory(start, end, t)
 
 
 def forward_swing_target(leg_idx: int, direction: float) -> tuple[float, float, float]:
@@ -220,23 +248,27 @@ def connect_serial() -> serial.Serial:
 
 
 def perform_handshake(ser: serial.Serial, timeout: float = 5.0) -> None:
-    """Arduino/main.ino의 HELLO 핸드셰이크를 완료한다."""
-    deadline = time.time() + timeout
+    """Arduino/main/main.ino의 HELLO 핸드셰이크를 완료한다."""
+    # NTP 보정처럼 시스템 벽시계가 바뀌어도 타임아웃은 일정해야 한다.
+    deadline = time.monotonic() + timeout
     if hasattr(ser, "reset_input_buffer"):
         ser.reset_input_buffer()
 
-    while time.time() < deadline:
+    while time.monotonic() < deadline:
         ser.write(b"HELLO\n")
         ser.flush()
 
-        read_until = min(deadline, time.time() + 0.5)
-        while time.time() < read_until:
+        read_until = min(deadline, time.monotonic() + 0.5)
+        while time.monotonic() < read_until:
             raw = ser.readline()
             if not raw:
                 continue
             line = raw.decode("utf-8", errors="ignore").strip()
             if line == "ACK:HELLO":
                 return
+            if line.startswith("NACK:HELLO:"):
+                reason = line[len("NACK:HELLO:"):] or "UNKNOWN"
+                raise RuntimeError(f"Arduino HELLO 거부: {reason}")
 
     raise RuntimeError("Arduino HELLO 핸드셰이크 실패")
 
@@ -248,18 +280,28 @@ class FrameAckTracker:
         self._condition = threading.Condition()
         self._results: dict[int, tuple[bool, str | None]] = {}
         self._enabled = False
+        self._generation = 0
 
-    def enable(self) -> None:
+    def enable(self) -> int:
         with self._condition:
+            # Arduino가 리셋되면 sequence가 1로 돌아가므로 수신기와
+            # 대기자 모두가 같은 연결 세대를 제시해야 한다.
+            self._generation += 1
+            self._results.clear()
             self._enabled = True
             self._condition.notify_all()
+            return self._generation
 
-    def disable(self) -> None:
+    def disable(self, generation: int | None = None) -> None:
         with self._condition:
+            if generation is not None and generation != self._generation:
+                return
             self._enabled = False
+            self._generation += 1
+            self._results.clear()
             self._condition.notify_all()
 
-    def feed_line(self, line: str) -> bool:
+    def feed_line(self, line: str, generation: int | None = None) -> bool:
         parts = line.strip().split(":", 3)
         if len(parts) < 3 or parts[0] not in ("ACK", "NACK") \
                 or parts[1] != "FRAME":
@@ -272,6 +314,11 @@ class FrameAckTracker:
         success = parts[0] == "ACK"
         reason = parts[3] if len(parts) == 4 else None
         with self._condition:
+            if not self._enabled or (generation is not None
+                                     and generation != self._generation):
+                # 닫힌 연결의 수신 thread가 느리게 종료되며 넘긴
+                # ACK를 다음 연결에 저장하지 않는다.
+                return True
             self._results[sequence] = (success, reason)
             # 오래된 응답이 무한히 쌓이지 않도록 제한한다.
             while len(self._results) > 32:
@@ -281,16 +328,35 @@ class FrameAckTracker:
 
     def wait(self, sequence: int, timeout: float = FRAME_ACK_TIMEOUT) \
             -> tuple[bool, str | None]:
+        return self.wait_for_generation(sequence, timeout, None)
+
+    def wait_for_generation(
+            self, sequence: int, timeout: float = FRAME_ACK_TIMEOUT,
+            generation: int | None = None) -> tuple[bool, str | None]:
         deadline = time.monotonic() + timeout
         with self._condition:
+            expected_generation = (
+                self._generation if generation is None else generation
+            )
             if not self._enabled:
-                return True, None
+                return False, "ACK_TRACKER_DISABLED"
+            if expected_generation != self._generation:
+                return False, "ACK_TRACKER_STALE_CONNECTION"
             while sequence not in self._results:
+                if not self._enabled:
+                    return False, "ACK_TRACKER_DISABLED"
+                if expected_generation != self._generation:
+                    return False, "ACK_TRACKER_STALE_CONNECTION"
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return False, "ACK_TIMEOUT"
                 self._condition.wait(remaining)
             return self._results.pop(sequence)
+
+    def waiter(self, generation: int):
+        """Return an ACK waiter that cannot cross a serial reconnect."""
+        return lambda sequence, timeout=FRAME_ACK_TIMEOUT: \
+            self.wait_for_generation(sequence, timeout, generation)
 
 
 class SerialLineReceiver:
@@ -300,15 +366,18 @@ class SerialLineReceiver:
         self.ser = ser
         self.ack_tracker = ack_tracker
         self.running = False
+        self.generation: int | None = None
 
-    def start(self) -> None:
+    def start(self) -> int:
         self.running = True
-        self.ack_tracker.enable()
+        generation = self.ack_tracker.enable()
+        self.generation = generation
         threading.Thread(target=self._run, daemon=True).start()
+        return generation
 
     def stop(self) -> None:
         self.running = False
-        self.ack_tracker.disable()
+        self.ack_tracker.disable(self.generation)
 
     def _run(self) -> None:
         while self.running:
@@ -316,7 +385,7 @@ class SerialLineReceiver:
             if not raw:
                 continue
             line = raw.decode("ascii", errors="replace").strip()
-            if line and not self.ack_tracker.feed_line(line):
+            if line and not self.ack_tracker.feed_line(line, self.generation):
                 print(f"[Serial RX] {line}")
 
 
@@ -324,7 +393,7 @@ def send_angles(ser: serial.Serial,
                 angles: list[tuple[float, float, float] | None],
                 sequence: int = 0) -> bool:
     """
-    Arduino/main.ino가 파싱하는 JSON 형식으로 18개 각도를 전송한다.
+    Arduino/main/main.ino가 파싱하는 JSON 형식으로 18개 각도를 전송한다.
     도달 불가 또는 안전 범위 밖인 프레임은 전송하지 않는다.
     """
     frame = build_angle_frame(angles, sequence)
@@ -364,13 +433,22 @@ def to_servo_commands(angles: list[tuple[float, float, float] | None]) \
         if a is None:
             return None
 
-        coxa_abs, femur, tibia = a
+        coxa_abs, femur_geometry, tibia_geometry = a
         _, _, _, _, default_angle = LEG_CONFIG[leg_idx]
-        coxa = normalize_degrees(coxa_abs - default_angle)
+        # Antdroid antfirm/leg.cpp와 동일한 관절 부호 규칙이다.
+        coxa = -normalize_degrees(coxa_abs - default_angle)
+        if leg_idx < 3:  # LF, LM, LR
+            femur = femur_geometry
+            tibia = -(tibia_geometry + 90.0)
+            femur_min, femur_max = LEFT_FEMUR_CMD_MIN, LEFT_FEMUR_CMD_MAX
+        else:  # RF, RM, RR
+            femur = -femur_geometry
+            tibia = tibia_geometry + 90.0
+            femur_min, femur_max = RIGHT_FEMUR_CMD_MIN, RIGHT_FEMUR_CMD_MAX
 
         if not (COXA_CMD_MIN <= coxa <= COXA_CMD_MAX):
             return None
-        if not (FEMUR_CMD_MIN <= femur <= FEMUR_CMD_MAX):
+        if not (femur_min <= femur <= femur_max):
             return None
         if not (TIBIA_CMD_MIN <= tibia <= TIBIA_CMD_MAX):
             return None
@@ -381,9 +459,12 @@ def to_servo_commands(angles: list[tuple[float, float, float] | None]) \
 
 
 def normalize_degrees(angle: float) -> float:
-    while angle > 180.0:
+    if not math.isfinite(angle):
+        return math.nan
+    angle = math.fmod(angle, 360.0)
+    if angle > 180.0:
         angle -= 360.0
-    while angle < -180.0:
+    elif angle < -180.0:
         angle += 360.0
     return angle
 
@@ -398,6 +479,7 @@ class TripodGait:
         self.sequence = 1
         neutral_angles = solve_all([neutral_foot(i) for i in range(6)])
         self.last_commands = to_servo_commands(neutral_angles)
+        self.active_action = "STOP"
 
     @property
     def foot_pos(self) -> list[tuple[float, float, float]]:
@@ -458,40 +540,52 @@ class TripodGait:
         한 Tripod 사이클 실행
         direction: 1.0=전진, -1.0=후진
         """
-        return self._run_frames(
+        action = "WALK" if direction >= 0.0 else "BACKWARD"
+        if not self._prepare_action(action, stop_requested):
+            return False
+        completed = self._run_frames(
             lambda: self.planner.next_frame(direction),
             STEPS * 2,
             stop_requested,
         )
+        if completed:
+            self.active_action = action
+        return completed
 
-    def stand(self, stop_requested=None) -> bool:
-        """현재 발끝 위치에서 중립 위치까지 S-curve로 이동한다."""
-        starts = list(self.planner.last_output_pos)
-        targets = [neutral_foot(i) for i in range(6)]
-        for frame_index in range(STAND_STEPS):
+    def _prepare_action(self, action: str, stop_requested=None) -> bool:
+        """반대 방향/회전 전환 전에 여섯 발을 안전한 기립 자세로 모은다."""
+        if self.active_action in ("STOP", action):
+            return True
+        return self._stand_frames(stop_requested)
+
+    def _stand_frames(self, stop_requested=None) -> bool:
+        for _, angles in self.planner.stand_frames():
             if stop_requested is not None and stop_requested():
                 return False
-            t = (frame_index + 1) / STAND_STEPS
-            positions = [
-                stance_trajectory(starts[i], targets[i], t) for i in range(6)
-            ]
-            completed = self._send_frame(solve_all(positions), stop_requested)
-            # 프레임은 중단 신호가 sleep 중 들어왔어도 이미 Arduino에 적용됐다.
-            self.planner.last_output_pos = list(positions)
-            self.planner.foot_pos = list(positions)
-            if not completed:
+            if not self._send_frame(angles, stop_requested):
+                self.planner.abort_phase()
                 return False
-        self.planner.reset()
+        self.active_action = "STOP"
         print("[Gait] 기립 자세 완료")
         return True
 
+    def stand(self, stop_requested=None) -> bool:
+        """들린 발을 먼저 착지시킨 뒤 여섯 발을 최소-jer크로 중립 정렬한다."""
+        return self._stand_frames(stop_requested)
+
     def turn(self, clockwise: bool = True, stop_requested=None) -> bool:
         """몸 중심 회전 행렬을 사용하는 tripod 제자리 회전."""
-        return self._run_frames(
+        action = "TURN_RIGHT" if clockwise else "TURN_LEFT"
+        if not self._prepare_action(action, stop_requested):
+            return False
+        completed = self._run_frames(
             lambda: self.planner.next_turn_frame(clockwise),
             STEPS * 2,
             stop_requested,
         )
+        if completed:
+            self.active_action = action
+        return completed
 
 
 class TripodGaitPlanner:
@@ -505,6 +599,10 @@ class TripodGaitPlanner:
     PHASES = ((GROUP_A, GROUP_B), (GROUP_B, GROUP_A))
 
     def __init__(self) -> None:
+        self.foot_pos: list[tuple[float, float, float]] = []
+        self.last_output_pos: list[tuple[float, float, float]] = []
+        self.phase_index = 0
+        self.frame_index = 0
         self.reset()
 
     def reset(self) -> None:
@@ -518,6 +616,28 @@ class TripodGaitPlanner:
         self.foot_pos = list(self.last_output_pos)
         self.frame_index = 0
 
+    def stand_frames(self):
+        """현재 자세에서 안전 착지 후 중립으로 이동하는 IK 프레임을 생성한다."""
+        starts = list(self.last_output_pos)
+        touchdown = [
+            (position[0], position[1], neutral_foot(index)[2])
+            for index, position in enumerate(starts)
+        ]
+        targets = [neutral_foot(index) for index in range(6)]
+
+        stages = ((starts, touchdown), (touchdown, targets))
+        for stage_starts, stage_targets in stages:
+            for frame_index in range(STAND_STEPS):
+                t = (frame_index + 1) / STAND_STEPS
+                positions = list(stage_targets) if frame_index == STAND_STEPS - 1 else [
+                    stance_trajectory(stage_starts[index], stage_targets[index], t)
+                    for index in range(6)
+                ]
+                self.last_output_pos = list(positions)
+                self.foot_pos = list(positions)
+                yield positions, solve_all(positions)
+        self.reset()
+
     def _next_frame(self, swing_target, stance_target) \
             -> tuple[list[tuple[float, float, float]],
                      list[tuple[float, float, float] | None]]:
@@ -527,10 +647,10 @@ class TripodGaitPlanner:
 
         for idx in swing_group:
             foot_positions[idx] = swing_trajectory(
-                self.foot_pos[idx], swing_target(idx), t
+                self.foot_pos[idx], swing_target(idx), t, neutral_foot(idx)
             )
         for idx in stance_group:
-            foot_positions[idx] = stance_trajectory(
+            foot_positions[idx] = support_trajectory(
                 self.foot_pos[idx], stance_target(idx), t
             )
 
@@ -609,8 +729,8 @@ if __name__ == "__main__":
     ser = connect_serial()
     ack_tracker = FrameAckTracker()
     receiver = SerialLineReceiver(ser, ack_tracker)
-    receiver.start()
-    gait = TripodGait(ser, ack_tracker.wait)
+    ack_generation = receiver.start()
+    gait = TripodGait(ser, ack_tracker.waiter(ack_generation))
 
     try:
         print(f"[Gait] main.ino로 '{args.action}' 각도 전송 시작")
