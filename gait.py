@@ -63,7 +63,12 @@ STEP_LENGTH  = 40.0    # Antdroid 기본 step=20의 rear↔front 전체 거리 (
 STEP_HEIGHT  = 30.0    # Antdroid Configuration.h의 Gap (mm)
 BODY_HEIGHT  = 110.0   # Antdroid Configuration.h의 FootHeight 절댓값 (mm)
 FOOT_DISTANCE = 120.0  # Antdroid Configuration.h의 FootDistance (mm)
-GAIT_SPEED   = 0.03    # 프레임 최소 주기 (초)
+# ARES.ino applies all 18 PWM targets and then holds the accepted frame for
+# 120 ms.  Keep this as a post-ACK hold so serial parsing and I2C application
+# time cannot shorten the physical pose dwell seen in the validated video.
+FRAME_HOLD_AFTER_ACK_SEC = 0.120
+# Backward-compatible name used by the Webots controller as its frame period.
+GAIT_SPEED   = FRAME_HOLD_AFTER_ACK_SEC
 STEPS        = 12      # Swing/Stance 분할 프레임 수
 STAND_STEPS  = 12      # 현재 자세에서 중립 자세까지의 보간 프레임 수
 TURN_ANGLE_DEG = 10.0  # 한 회전 사이클의 발끝 목표 각도
@@ -494,7 +499,6 @@ class TripodGait:
         if commands is None:
             raise RuntimeError("IK 프레임이 안전 범위를 벗어났습니다.")
 
-        started_at = time.monotonic()
         sequence = self.sequence
         self.sequence = (self.sequence + 1) & 0x7FFFFFFF
         if not send_angles(self.ser, angles, sequence):
@@ -507,6 +511,11 @@ class TripodGait:
                     f"Arduino 프레임 거부/응답 지연: seq={sequence}, reason={reason}"
                 )
 
+        # ACK means main.ino has validated and applied all 18 joints. With no
+        # ACK waiter (tests/direct use), the completed serial write is the best
+        # available application boundary.
+        hold_started_at = time.monotonic()
+
         max_delta = 0.0
         if self.last_commands is not None:
             max_delta = max(
@@ -517,7 +526,7 @@ class TripodGait:
         frame_period = max(GAIT_SPEED, max_delta / MAX_JOINT_SPEED_DEG_S)
         self.last_commands = commands
 
-        while time.monotonic() - started_at < frame_period:
+        while time.monotonic() - hold_started_at < frame_period:
             if stop_requested is not None and stop_requested():
                 return False
             time.sleep(0.002)

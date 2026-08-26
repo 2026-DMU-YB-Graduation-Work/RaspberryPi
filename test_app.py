@@ -195,6 +195,45 @@ class AppCommandProtocolTest(unittest.TestCase):
             self.assertTrue(controller._command_changed(controller.command_version))
             self.assertEqual("STOP", controller.command)
 
+    def test_500ms_heartbeat_keeps_120ms_24_frame_cycle_active(self):
+        controller = self.ready_controller(command_timeout_sec=1.5)
+        clock = [100.0]
+        heartbeat_interval = 0.5
+        frame_period = 0.12
+        frame_count = 24
+        next_heartbeat = clock[0] + heartbeat_interval
+        heartbeat_count = 0
+
+        def run_slow_cycle(**kwargs):
+            nonlocal next_heartbeat, heartbeat_count
+            stop_requested = kwargs["stop_requested"]
+            cycle_started_at = clock[0]
+            for frame_index in range(frame_count):
+                frame_end = cycle_started_at + (frame_index + 1) * frame_period
+                while next_heartbeat <= frame_end:
+                    clock[0] = next_heartbeat
+                    self.assertTrue(controller.set_command("WALK"))
+                    next_heartbeat += heartbeat_interval
+                    heartbeat_count += 1
+                clock[0] = frame_end
+                self.assertFalse(stop_requested())
+            controller.running = False
+            return True
+
+        controller.gait.step.side_effect = run_slow_cycle
+        with patch.object(RUNTIME.time, "monotonic", side_effect=lambda: clock[0]):
+            self.assertTrue(controller.set_command("WALK"))
+            original_version = controller.command_version
+            controller.running = True
+            controller._run(controller.worker_generation)
+
+        self.assertGreater(frame_period * frame_count, controller.command_timeout_sec)
+        self.assertEqual(5, heartbeat_count)
+        self.assertEqual(original_version, controller.command_version)
+        self.assertEqual("WALK", controller.command)
+        self.assertEqual("WALK", controller.applied_command)
+        controller.gait.step.assert_called_once()
+
     @staticmethod
     def ready_controller(command_timeout_sec=1.5):
         controller = RUNTIME.RobotMotionController(

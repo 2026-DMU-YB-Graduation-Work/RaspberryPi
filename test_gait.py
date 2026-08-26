@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from gait import (
     BODY_HEIGHT,
+    FRAME_HOLD_AFTER_ACK_SEC,
     STEP_HEIGHT,
     STEPS,
     STAND_STEPS,
@@ -45,6 +46,61 @@ class FakeSerial:
 
 
 class GaitPlannerTest(unittest.TestCase):
+    def test_arduino_and_pi_share_120ms_frame_hold_contract(self):
+        project_root = Path(__file__).resolve().parents[1]
+        ares_source = (
+            project_root / "Arduino" / "ARES" / "ARES.ino"
+        ).read_text(encoding="utf-8")
+        gait_header = (
+            project_root / "Arduino" / "ARES" / "simulation_gait.h"
+        ).read_text(encoding="utf-8")
+
+        arduino_hold = re.search(
+            r"SIM_GAIT_FRAME_DELAY_MS\s*=\s*(\d+)", ares_source
+        )
+        frame_count = re.search(
+            r"SIM_GAIT_FRAME_COUNT\s*=\s*(\d+)", gait_header
+        )
+        self.assertIsNotNone(arduino_hold)
+        self.assertIsNotNone(frame_count)
+        self.assertEqual(120, int(arduino_hold.group(1)))
+        self.assertEqual(
+            int(arduino_hold.group(1)),
+            round(FRAME_HOLD_AFTER_ACK_SEC * 1000),
+        )
+        self.assertEqual(36, int(frame_count.group(1)))
+        self.assertAlmostEqual(
+            4.32,
+            int(frame_count.group(1)) * FRAME_HOLD_AFTER_ACK_SEC,
+        )
+
+    def test_frame_hold_starts_after_arduino_ack(self):
+        serial = FakeSerial([])
+        clock = {"now": 10.0}
+        ack_completed_at = []
+
+        def ack_waiter(_sequence, _timeout):
+            # Model JSON parsing plus 18 PCA9685 writes before main.ino ACKs.
+            clock["now"] += 0.037
+            ack_completed_at.append(clock["now"])
+            return True, None
+
+        def fake_sleep(duration):
+            clock["now"] += duration
+
+        gait = TripodGait(serial, ack_waiter=ack_waiter)
+        neutral_angles = solve_all([neutral_foot(index) for index in range(6)])
+        with patch("gait.time.monotonic", side_effect=lambda: clock["now"]), \
+                patch("gait.time.sleep", side_effect=fake_sleep):
+            self.assertTrue(gait._send_frame(neutral_angles))
+
+        held_for = clock["now"] - ack_completed_at[0]
+        self.assertGreaterEqual(held_for, FRAME_HOLD_AFTER_ACK_SEC)
+        self.assertLess(
+            held_for,
+            FRAME_HOLD_AFTER_ACK_SEC + 0.0021,
+        )
+
     def test_s_curve_has_continuous_velocity_and_acceleration_at_boundaries(self):
         """The easing law must not command an acceleration step at lift/landing."""
         step = 1e-3
