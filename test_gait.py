@@ -2,13 +2,17 @@ import json
 import math
 import re
 import threading
+import types
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from gait import (
     BODY_HEIGHT,
+    CAMERA_BACKWARD_DIRECTION,
+    CAMERA_FORWARD_DIRECTION,
     FRAME_HOLD_AFTER_ACK_SEC,
+    LEG_CONFIG,
     STEP_HEIGHT,
     STEPS,
     STAND_STEPS,
@@ -19,12 +23,14 @@ from gait import (
     neutral_foot,
     normalize_degrees,
     perform_handshake,
+    run_action,
     support_trajectory,
     smooth_progress,
     swing_trajectory,
     to_servo_commands,
 )
 from IK import solve_all
+from posture import PostureCorrection, PostureDiagnostics
 
 
 class FakeSerial:
@@ -46,7 +52,33 @@ class FakeSerial:
 
 
 class GaitPlannerTest(unittest.TestCase):
-    def test_arduino_and_pi_share_120ms_frame_hold_contract(self):
+    @staticmethod
+    def _body_origin_margin(stance_legs, positions):
+        """Signed support-triangle margin under the explicit CoM=(0, 0) proxy."""
+        points = [
+            (
+                LEG_CONFIG[leg][2] + positions[leg][0],
+                LEG_CONFIG[leg][3] + positions[leg][1],
+            )
+            for leg in stance_legs
+        ]
+        area_twice = sum(
+            points[index][0] * points[(index + 1) % 3][1]
+            - points[(index + 1) % 3][0] * points[index][1]
+            for index in range(3)
+        )
+        winding = 1.0 if area_twice > 0.0 else -1.0
+        margins = []
+        for index in range(3):
+            ax, ay = points[index]
+            bx, by = points[(index + 1) % 3]
+            margins.append(
+                winding * ((bx - ax) * -ay - (by - ay) * -ax)
+                / math.hypot(bx - ax, by - ay)
+            )
+        return min(margins)
+
+    def test_arduino_and_pi_share_smooth_low_speed_frame_contract(self):
         project_root = Path(__file__).resolve().parents[1]
         ares_source = (
             project_root / "Arduino" / "ARES" / "ARES.ino"
@@ -63,15 +95,19 @@ class GaitPlannerTest(unittest.TestCase):
         )
         self.assertIsNotNone(arduino_hold)
         self.assertIsNotNone(frame_count)
-        self.assertEqual(120, int(arduino_hold.group(1)))
+        self.assertEqual(80, int(arduino_hold.group(1)))
         self.assertEqual(
             int(arduino_hold.group(1)),
             round(FRAME_HOLD_AFTER_ACK_SEC * 1000),
         )
-        self.assertEqual(36, int(frame_count.group(1)))
+        self.assertEqual(STEPS * 3, int(frame_count.group(1)))
         self.assertAlmostEqual(
             4.32,
             int(frame_count.group(1)) * FRAME_HOLD_AFTER_ACK_SEC,
+        )
+        self.assertAlmostEqual(
+            2.88,
+            STEPS * 2 * FRAME_HOLD_AFTER_ACK_SEC,
         )
 
     def test_frame_hold_starts_after_arduino_ack(self):
@@ -119,22 +155,23 @@ class GaitPlannerTest(unittest.TestCase):
             self.assertAlmostEqual(0.0, first_derivative(boundary), delta=0.01)
             self.assertAlmostEqual(0.0, second_derivative(boundary), delta=0.05)
 
-    def test_swing_uses_antdroid_transfer_midpoint(self):
+    def test_swing_uses_one_continuous_arch_without_apex_pause(self):
         start = (0.0, 0.0, -BODY_HEIGHT)
         end = (40.0, 0.0, -BODY_HEIGHT)
-        transfer = (0.0, 0.0, -BODY_HEIGHT)
 
         self.assertEqual(
-            (0.0, 0.0, -BODY_HEIGHT + STEP_HEIGHT),
-            swing_trajectory(start, end, 0.5, transfer),
+            (20.0, 0.0, -BODY_HEIGHT + STEP_HEIGHT),
+            swing_trajectory(start, end, 0.5),
         )
-        middle = swing_trajectory(start, end, 0.75, transfer)
-        self.assertAlmostEqual(20.0, middle[0])
-        self.assertAlmostEqual(0.0, middle[1])
-        self.assertAlmostEqual(-BODY_HEIGHT + STEP_HEIGHT * 0.5, middle[2])
+        before_apex = swing_trajectory(start, end, 0.49)
+        after_apex = swing_trajectory(start, end, 0.51)
+        self.assertLess(before_apex[0], 20.0)
+        self.assertGreater(after_apex[0], 20.0)
+        self.assertGreater(before_apex[2], -BODY_HEIGHT)
+        self.assertGreater(after_apex[2], -BODY_HEIGHT)
         self.assertEqual(
             end,
-            swing_trajectory(start, end, 1.0, transfer),
+            swing_trajectory(start, end, 1.0),
         )
 
     def test_support_uses_full_phase_minimum_jerk_progress(self):
@@ -158,7 +195,11 @@ class GaitPlannerTest(unittest.TestCase):
             planner = TripodGaitPlanner()
             for sequence in range(STEPS * 2):
                 if action in ("forward", "backward"):
-                    _, angles = planner.next_frame(1.0 if action == "forward" else -1.0)
+                    _, angles = planner.next_frame(
+                        CAMERA_FORWARD_DIRECTION
+                        if action == "forward"
+                        else CAMERA_BACKWARD_DIRECTION
+                    )
                 else:
                     _, angles = planner.next_turn_frame(action == "right")
 
@@ -168,6 +209,34 @@ class GaitPlannerTest(unittest.TestCase):
                 self.assertEqual(sequence, payload["seq"])
                 self.assertEqual(3, len(payload["L"]))
                 self.assertEqual(3, len(payload["R"]))
+
+    def test_planned_tripod_support_contains_assumed_body_origin(self):
+        """Geometry regression only: the actual robot CoM is not yet measured."""
+        observed_minimum = {}
+        for action in ("forward", "backward", "left", "right"):
+            planner = TripodGaitPlanner()
+            margins = []
+            for _ in range(STEPS * 2):
+                stance_legs = planner.PHASES[planner.phase_index][1]
+                if action in ("forward", "backward"):
+                    positions, _angles = planner.next_frame(
+                        CAMERA_FORWARD_DIRECTION
+                        if action == "forward"
+                        else CAMERA_BACKWARD_DIRECTION
+                    )
+                else:
+                    positions, _angles = planner.next_turn_frame(
+                        action == "right"
+                    )
+                margins.append(self._body_origin_margin(stance_legs, positions))
+
+            observed_minimum[action] = min(margins)
+            self.assertGreater(observed_minimum[action], 0.0, action)
+
+        self.assertAlmostEqual(67.9577, observed_minimum["forward"], places=3)
+        self.assertAlmostEqual(67.9577, observed_minimum["backward"], places=3)
+        self.assertAlmostEqual(85.6467, observed_minimum["left"], places=3)
+        self.assertAlmostEqual(85.6467, observed_minimum["right"], places=3)
 
     def test_all_gaits_remain_safe_and_bounded_across_multiple_cycles(self):
         for action in ("forward", "backward", "left", "right"):
@@ -180,7 +249,9 @@ class GaitPlannerTest(unittest.TestCase):
             for frame_index in range(STEPS * 2 * 10):
                 if action in ("forward", "backward"):
                     positions, angles = planner.next_frame(
-                        1.0 if action == "forward" else -1.0
+                        CAMERA_FORWARD_DIRECTION
+                        if action == "forward"
+                        else CAMERA_BACKWARD_DIRECTION
                     )
                 else:
                     positions, angles = planner.next_turn_frame(action == "right")
@@ -260,26 +331,76 @@ class GaitPlannerTest(unittest.TestCase):
             / "Arduino" / "ARES" / "simulation_gait.h"
         )
         header = header_path.read_text(encoding="utf-8")
-        table_body = header.split("PROGMEM = {", 1)[1].rsplit("};", 1)[0]
-        actual = [
-            [int(value) for value in re.findall(r"-?\d+", line)]
-            for line in table_body.splitlines()
-            if "{" in line
-        ]
+        def read_table(name):
+            table_body = header.split(
+                f"const int16_t {name}", 1
+            )[1].split("PROGMEM = {", 1)[1].split("};", 1)[0]
+            return [
+                [int(value) for value in re.findall(r"-?\d+", line)]
+                for line in table_body.splitlines()
+                if "{" in line
+            ]
 
-        planner = TripodGaitPlanner()
-        expected = []
-        for _ in range(36):
-            _, angles = planner.next_frame(1.0)
-            commands = to_servo_commands(angles)
-            self.assertIsNotNone(commands)
-            expected.append([
-                round(value * 10)
-                for leg_commands in commands
-                for value in leg_commands
-            ])
+        for name, direction in (
+            ("SIM_GAIT_COMMANDS", CAMERA_BACKWARD_DIRECTION),
+            ("SIM_GAIT_CAMERA_FORWARD_COMMANDS", CAMERA_FORWARD_DIRECTION),
+        ):
+            planner = TripodGaitPlanner()
+            expected = []
+            for _ in range(STEPS * 3):
+                _, angles = planner.next_frame(direction)
+                commands = to_servo_commands(angles)
+                self.assertIsNotNone(commands)
+                expected.append([
+                    round(value * 10)
+                    for leg_commands in commands
+                    for value in leg_commands
+                ])
 
-        self.assertEqual(expected, actual)
+            self.assertEqual(expected, read_table(name))
+
+    def test_camera_side_is_canonical_cli_forward(self):
+        gait = Mock()
+
+        run_action(gait, "walk")
+        gait.step.assert_called_once_with(direction=CAMERA_FORWARD_DIRECTION)
+        gait.reset_mock()
+        run_action(gait, "backward")
+        gait.step.assert_called_once_with(direction=CAMERA_BACKWARD_DIRECTION)
+
+    def test_ares_n_w_and_g_use_camera_forward_gait_table(self):
+        source = (
+            Path(__file__).resolve().parents[1]
+            / "Arduino" / "ARES" / "ARES.ino"
+        ).read_text(encoding="utf-8")
+        one_cycle = source.split("void runOneSimulationCycle()", 1)[1].split(
+            "void runContinuousSimulationGait()", 1
+        )[0]
+        continuous = source.split(
+            "void runContinuousSimulationGait()", 1
+        )[1].split("uint32_t calibrationChecksum", 1)[0]
+        single_frame = source.split(
+            "bool applySimulationFrame(uint8_t frameIndex)", 1
+        )[1].split("bool executeNextSimulationFrame()", 1)[0]
+
+        self.assertIn("SIM_GAIT_CAMERA_FORWARD_COMMANDS", one_cycle)
+        self.assertIn("SIM_GAIT_CAMERA_FORWARD_COMMANDS", single_frame)
+        self.assertNotIn("SIM_GAIT_COMMANDS", single_frame)
+        self.assertIn("executeNextSimulationFrame()", continuous)
+
+    def test_webots_uses_camera_forward_frames_and_projection(self):
+        source = (
+            Path(__file__).resolve().parents[1]
+            / "controllers" / "hexapod_controller" / "hexapod_controller.py"
+        ).read_text(encoding="utf-8")
+
+        self.assertIn(
+            "planner.next_frame(CAMERA_FORWARD_DIRECTION)", source
+        )
+        self.assertIn(
+            "planner.next_frame(CAMERA_BACKWARD_DIRECTION)", source
+        )
+        self.assertIn("reference_yaw + 180.0", source)
 
     def test_handshake_accepts_ready_arduino(self):
         serial = FakeSerial([b"ACK:HELLO\n"])
@@ -308,6 +429,69 @@ class GaitPlannerTest(unittest.TestCase):
             gait.step()
 
         self.assertEqual(1, len(serial.writes))
+
+    def test_posture_diagnostic_commits_only_after_frame_ack(self):
+        neutral_angles = solve_all([neutral_foot(index) for index in range(6)])
+
+        for accepted, expected_state in ((True, "ACTIVE"), (False, "INVALID")):
+            gait = TripodGait(
+                FakeSerial([]),
+                ack_waiter=lambda _seq, _timeout, value=accepted:
+                    (value, None if value else "ACK_TIMEOUT"),
+            )
+            diagnostics = PostureDiagnostics()
+            gait.planner.posture_diagnostics = diagnostics
+            gait.planner.posture_compensator = types.SimpleNamespace(enabled=True)
+            gait.planner._set_pending_posture(  # pylint: disable=protected-access
+                PostureCorrection(roll_deg=1.0, pitch_deg=-1.0, state="ACTIVE"),
+                1.0,
+            )
+
+            with patch("gait.GAIT_SPEED", 0.0):
+                if accepted:
+                    self.assertTrue(gait._send_frame(neutral_angles))
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "ACK_TIMEOUT"):
+                        gait._send_frame(neutral_angles)
+
+            snapshot = diagnostics.snapshot()
+            self.assertEqual(expected_state, snapshot.state)
+            if accepted:
+                self.assertEqual((1.0, -1.0),
+                                 (snapshot.roll_deg, snapshot.pitch_deg))
+            else:
+                self.assertEqual((0.0, 0.0),
+                                 (snapshot.roll_deg, snapshot.pitch_deg))
+
+    def test_frame_nack_retains_last_acknowledged_applied_correction(self):
+        responses = iter(((True, None), (False, "SERVO_HW")))
+        gait = TripodGait(
+            FakeSerial([]),
+            ack_waiter=lambda _seq, _timeout: next(responses),
+        )
+        diagnostics = PostureDiagnostics()
+        gait.planner.posture_diagnostics = diagnostics
+        gait.planner.posture_compensator = types.SimpleNamespace(enabled=True)
+        neutral_angles = solve_all([neutral_foot(index) for index in range(6)])
+
+        gait.planner._set_pending_posture(  # pylint: disable=protected-access
+            PostureCorrection(roll_deg=1.0, pitch_deg=-1.0, state="ACTIVE"),
+            1.0,
+        )
+        with patch("gait.GAIT_SPEED", 0.0):
+            self.assertTrue(gait._send_frame(neutral_angles))
+
+        gait.planner._set_pending_posture(  # pylint: disable=protected-access
+            PostureCorrection(roll_deg=2.0, pitch_deg=-2.0, state="ACTIVE"),
+            1.0,
+        )
+        with self.assertRaisesRegex(RuntimeError, "SERVO_HW"):
+            gait._send_frame(neutral_angles)
+
+        snapshot = diagnostics.snapshot()
+        self.assertEqual("INVALID", snapshot.state)
+        self.assertEqual((1.0, -1.0),
+                         (snapshot.roll_deg, snapshot.pitch_deg))
 
     def test_stop_request_aborts_phase_without_sending_more_frames(self):
         serial = FakeSerial([])

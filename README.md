@@ -34,12 +34,87 @@ CA 인증서 SAN은 실제 broker hostname과 일치해야 하며 `ARES_MQTT_CA_
 명령은 `commandId`, `gait`, `issuedAt`을 사용한다. Pi는 유효 명령에 `RECEIVED`, 해당
 보행 frame의 Arduino ACK 확인에 `APPLIED`, NACK/timeout/하드웨어 오류에 `FAILED`를
 `hexapod/{robotId}/command-result`로 발행한다. 센서 `timestamp`는 Pi 측 측정 시각이다.
+실제 ARES의 전방은 카메라 장착면이다. 기존 Antdroid 플래너 좌표에서 이 방향은 `-1.0`이므로
+`WALK`는 `CAMERA_FORWARD_DIRECTION=-1.0`, `BACKWARD`는 반대인 `1.0`을 사용한다.
+다리 이름과 Arduino 채널 순서는 기존 배선 호환성을 위해 변경하지 않는다.
+모든 QoS 1 발행은 Paho의 로컬 제출 성공과 broker `PUBACK` 성공을 구분한다. 별도 bounded
+tracker가 `ARES_MQTT_PUBACK_TIMEOUT_SEC` 안의 확인만 성공으로 처리하므로 MQTT callback,
+Arduino 수신 및 gait worker를 기다리게 하지 않는다. sensor/status/alert의 추적 용량
+`ARES_MQTT_PUBACK_MAX_PENDING`과 command-result 전용 용량
+`ARES_MQTT_COMMAND_PUBACK_MAX_PENDING`은 분리된다. 따라서 telemetry 포화가
+`RECEIVED`→`APPLIED/FAILED` 제출 순서를 막지 않는다. `RECEIVED` 제출에 실패한 command의
+terminal 결과는 단독 제출하지 않고 fail-closed 처리한다. 각 용량이 차면 새 발행은 broker
+제출 전에 거부되며 Paho 자체 outbound queue도 `ARES_MQTT_MAX_QUEUED_MESSAGES`로 제한한다.
+이 Paho 상한은 두 PUBACK tracker 상한의 합 이상이어야 command-result용 공간을 telemetry가
+잠식하지 않는다. 잘못된 조합은 하드웨어 초기화 전에 시작을 거부한다.
+사람 탐지 cooldown은 alert의 `PUBACK`가 확인된 시점부터 시작하며,
+timeout·단절·용량 초과는 실패 재시도 간격을 적용한다. timeout 뒤 도착한 ACK는 이미 실패
+처리된 시도를 성공으로 되돌리지 않는다. Paho는 개별 QoS 제출 취소 API를 제공하지 않으므로
+timeout 항목은 실제 ACK 또는 disconnect까지 tracker 용량을 계속 점유한다. 이 방식으로
+timeout 재시도가 Paho 내부 큐를 상한 너머로 누적시키지 않는다.
 
 Arduino Mega 연결이 완료된 경우에만 로봇 상태를 `ONLINE`으로 발행한다. 시리얼 연결
 실패, 5초 이상 수신 중단 또는 보행 프레임 오류가 발생하면 `ERROR`를 발행하고 5초마다
-재연결한다. 카메라 초기화와 프레임 수집도 실패 시 백그라운드에서 자동 재시도한다.
+재연결한다. 단, Arduino가 `I2C_TIMEOUT`, `SERIAL_TIMEOUT_LATCHED` 또는 motion latch
+영속화 실패를 반환하면 같은 프로세스에서 serial port를 다시 열지 않는다. 포트 open의
+DTR reset으로 안전 latch를
+지울 수 있기 때문이다. 또한 마지막 요청·적용 상태가 모두 STOP으로 확인되지 않은 동안
+serial read/watchdog이 끊기면 Arduino의 timeout status와 EEPROM write가 함께 유실된
+최악 경로로 간주한다. 이때 `ARES_HARDWARE_LOCKOUT_FILE`에 원인을 원자적으로 기록하고 Pi
+프로세스 재시작 뒤에도 serial open을 거부한다. 서비스 계정은 해당 경로의 상위 디렉터리에
+쓰기 권한이 있어야 한다. 몸체를 받치고 Arduino의 supported latch clear와 Mega reset을
+완료한 뒤에만 Pi 서비스를 정지한 상태에서 이 host lockout 파일을 현장 절차로 삭제한다.
+안전 절차를 우회하지 않도록 전원을 점검하고 프로세스를 명시적으로 재시작해야 한다. 카메라 초기화와
+프레임 수집도 실패 시 백그라운드에서 자동 재시도한다.
+
+Pi는 비STOP 명령을 적용하기 전에 같은 파일에 motion guard를 원자적 replace와 `fsync`로
+write-ahead하고 다시 읽어 검증한다. 저장할 수 없으면 `RECEIVED`도 발행하지 않고 이동을
+거부한다. 정상 실행 중 이 guard는 Arduino가 물리 STOP frame을 적용한 뒤에만 제거된다.
+MQTT disconnect, gait ACK timeout 또는 현재 serial/control transport 장애가 요청·적용 상태를
+불확실하게 만들면 guard를 hard lockout 원인으로 승격한다. 다음 프로세스는 serial port를 열지
+않으므로 `RECEIVED` 직후 disconnect가 STOP 뒤 WALK로 역전되는 경로도 차단된다.
+
+보호된 `/health`는 camera, video worker, Arduino, MQTT command subscription과 최근
+outbound `PUBACK` 확인이 모두 준비된 경우에만 `status: ok`를 반환한다. 최초 연결은 status
+발행의 PUBACK가 확인되기 전까지 degraded다. 하나라도 준비되지 않으면 HTTP 응답 자체는
+200을 유지하되 `status: degraded`와 각 boolean(`camera`, `videoWorker`, `arduino`,
+`mqtt`, `mqttPublishConfirmed`)으로 원인을 제공한다. timeout, queue full, 제출 오류 또는
+disconnect는 `mqttPublishConfirmed`를 false로 만들고 다음 정상 PUBACK가 true로 복구한다.
 
 운영 검증에서는 올바른 계정의 command subscribe와 sensor/status/result publish, 다른
 robot topic·익명·잘못된 CA·hostname 접근 거부, broker 재시작 후 LWT/retained status,
 동일 `commandId`의 `RECEIVED` 뒤 `APPLIED/FAILED`, 단절 시 STOP/HOLD와 오래된 명령
 거부를 실제 TLS broker에서 확인한다.
+
+## MPU6050 자세 보정
+
+Arduino는 MPU6050을 100 Hz로 읽어 Roll/Pitch를 추정하고, 25 Hz의 최신값 전용
+`IMU:` 시리얼 행을 보낸다. Pi는 이 값을 `posture.py`의 thread-safe snapshot에 저장하며
+`gait.py`가 기존 IK를 호출하기 직전에만 몸체 역회전 보정을 적용한다. `IK.py`의 링크 길이,
+부호와 관절 계산은 변경하지 않는다.
+
+자세 보정은 기본적으로 꺼져 있다. 로봇을 받침대에 올리고 실제 MPU 축과 장착 방향을
+확인한 뒤에만 `/etc/ares/ares.env`의 `ARES_POSTURE_ENABLED=true`를 사용한다.
+Roll/Pitch 방향이 반대라면 각 `*_SIGN`을 `-1`로 바꾼다. 보정은 코드에서 최대
+`3 deg`, 변화율 `8 deg/s`로 제한되며 0.2초 이상 새 샘플이 없거나 invalid이면 이전
+값을 계속 사용하지 않고 0으로 복귀한다. IK 도달 불가 시 보정량을 단계적으로 줄이고,
+무보정 좌표까지 실패할 때만 기존 gait 오류 처리를 사용한다.
+
+보정이 켜진 동안에는 STOP 상태에서도 약 80 ms 간격으로 중립 발 목표를 다시 계산한다.
+따라서 IMU가 stale/fault가 되면 slew 제한에 따라 실제 서보 명령도 무보정 중립으로
+복귀한다. 보정이 꺼져 있으면 STOP 후 새 프레임을 보내지 않는 기존 동작을 그대로
+유지한다. `SENSOR.posture.state`는 Arduino IMU 필터 상태이며, Pi가 실제로 적용한 값은
+별도의 `compensationEnabled`, `compensationState`, `compensationScale`,
+`appliedRoll`, `appliedPitch`로 전달한다. 적용값 진단은 Arduino 프레임 ACK 뒤에만
+확정한다. NACK/timeout이면 `INVALID`로 표시하되, 적용각은 0으로 가장하지 않고
+마지막으로 ACK가 확인된 값을 유지한다.
+
+현재 서보 프레임 주기는 80 ms(12.5 Hz)이고 보행 반주기는 18프레임이다. Swing은
+꼭대기에서 정지하지 않는 연속 아치를 사용하지만 전체 제어는 여전히 저속 보행 및 느린
+몸체 수평 보정용이다.
+넘어짐을 막는 고속 동적 균형 제어로 사용하면 안 된다. 실물 활성화 전에는 다음을 확인한다.
+
+1. 받침대에서 앞/뒤 및 좌/우 기울임에 대한 Roll/Pitch 부호를 확인한다.
+2. 3도 이하의 알려진 각도에서 여섯 다리의 보정 방향과 간섭을 확인한다.
+3. MPU 분리와 SDA 장애 때 보정이 해제되고 Arduino가 자동으로 보행을 재개하지 않는지 확인한다.
+4. 30분 정지 시험에서 드리프트, 시리얼 ACK 누락, brownout 및 I2C 오류가 없는지 확인한다.

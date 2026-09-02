@@ -7,6 +7,7 @@ import re
 import ssl
 import time
 import threading
+from collections import OrderedDict
 from pathlib import Path
 import paho.mqtt.client as mqtt
 from flask import Flask, Response, abort, request
@@ -29,7 +30,9 @@ def load_local_env():
 
 load_local_env()
 
-from gait import FrameAckTracker, TripodGait, connect_serial
+from gait import (CAMERA_BACKWARD_DIRECTION, CAMERA_FORWARD_DIRECTION,
+                  FrameAckTracker, TripodGait, connect_serial)
+from posture import attitude_state, posture_diagnostics
 from protocol import (build_sensor_payload, extract_command_envelope,
                       should_attempt_person_alert)
 
@@ -46,6 +49,9 @@ MQTT_USERNAME = os.getenv("ARES_MQTT_USERNAME", "")
 MQTT_PASSWORD = os.getenv("ARES_MQTT_PASSWORD", "")
 MQTT_TLS = os.getenv("ARES_MQTT_TLS", "true").lower() not in ("0", "false", "no")
 MQTT_CA_CERT = os.getenv("ARES_MQTT_CA_CERT", "")
+HARDWARE_LOCKOUT_FILE = Path(os.getenv(
+    "ARES_HARDWARE_LOCKOUT_FILE", "/var/lib/ares/hardware-lockout"
+))
 if not MQTT_USERNAME or not MQTT_PASSWORD:
     raise RuntimeError("ARES_MQTT_USERNAME과 ARES_MQTT_PASSWORD를 설정해야 합니다.")
 if MQTT_TLS and (not MQTT_CA_CERT or not Path(MQTT_CA_CERT).is_file()):
@@ -59,6 +65,26 @@ COMMAND_TIMEOUT_SEC = max(0.5, float(os.getenv("ARES_COMMAND_TIMEOUT_SEC", "1.5"
 COMMAND_CLOCK_SKEW_MS = max(1_000, int(os.getenv("ARES_COMMAND_CLOCK_SKEW_MS", "30000")))
 PERSON_ALERT_COOLDOWN_SEC = max(5.0, float(os.getenv("ARES_PERSON_ALERT_COOLDOWN_SEC", "60")))
 PERSON_ALERT_RETRY_SEC = 5.0
+MQTT_PUBACK_TIMEOUT_SEC = max(
+    0.1, float(os.getenv("ARES_MQTT_PUBACK_TIMEOUT_SEC", "3.0"))
+)
+MQTT_PUBACK_MAX_PENDING = max(
+    1, int(os.getenv("ARES_MQTT_PUBACK_MAX_PENDING", "64"))
+)
+MQTT_COMMAND_PUBACK_MAX_PENDING = max(
+    2, int(os.getenv("ARES_MQTT_COMMAND_PUBACK_MAX_PENDING", "128"))
+)
+MQTT_MAX_QUEUED_MESSAGES = int(
+    os.getenv("ARES_MQTT_MAX_QUEUED_MESSAGES", "256")
+)
+if MQTT_MAX_QUEUED_MESSAGES < 1:
+    raise RuntimeError("ARES_MQTT_MAX_QUEUED_MESSAGES는 1 이상이어야 합니다.")
+if MQTT_MAX_QUEUED_MESSAGES < (
+        MQTT_PUBACK_MAX_PENDING + MQTT_COMMAND_PUBACK_MAX_PENDING):
+    raise RuntimeError(
+        "ARES_MQTT_MAX_QUEUED_MESSAGES는 telemetry와 command-result "
+        "PUBACK 상한의 합 이상이어야 합니다."
+    )
 NOMINAL_SPEED_MPS = max(0.0, float(os.getenv("ARES_NOMINAL_SPEED_MPS", "0.08")))
 NOMINAL_TURN_RATE_DPS = max(0.0, float(os.getenv("ARES_NOMINAL_TURN_RATE_DPS", "20")))
 
@@ -83,12 +109,344 @@ MQTT_TOPIC_STATUS = f"hexapod/{ROBOT_ID}/status"
 MQTT_TOPIC_ALERT = f"hexapod/{ROBOT_ID}/alert"
 MQTT_TOPIC_COMMAND_RESULTS = f"hexapod/{ROBOT_ID}/command-result"
 mqtt_client = mqtt.Client()
+mqtt_client.max_queued_messages_set(MQTT_MAX_QUEUED_MESSAGES)
 if MQTT_USERNAME:
     mqtt_client.username_pw_set(MQTT_USERNAME, MQTT_PASSWORD)
 if MQTT_TLS:
     mqtt_client.tls_set(ca_certs=MQTT_CA_CERT, tls_version=ssl.PROTOCOL_TLS_CLIENT)
 mqtt_connected = threading.Event()
+mqtt_publish_confirmed = threading.Event()
+mqtt_subscription_mid = None
+mqtt_transition_lock = threading.RLock()
+mqtt_connection_generation = 0
 last_command_issued_at = 0
+
+
+class PubAckTracker:
+    """Bounded, non-blocking confirmation tracker for QoS 1 publishes."""
+
+    def __init__(self, capacity=64, timeout_sec=3.0, poll_sec=0.05,
+                 auto_start=True):
+        self.capacity = max(1, int(capacity))
+        self.timeout_sec = max(0.1, float(timeout_sec))
+        self.poll_sec = max(0.01, float(poll_sec))
+        self.auto_start = bool(auto_start)
+        self._condition = threading.Condition()
+        self._pending = OrderedDict()
+        self._reservations = set()
+        self._next_token = 0
+        self._worker = None
+        self._stopped = False
+
+    def reserve(self):
+        """Reserve one slot before Client.publish() so tracking stays bounded."""
+        with self._condition:
+            if self._stopped \
+                    or len(self._reservations) + len(self._pending) >= self.capacity:
+                return None
+            self._next_token += 1
+            reservation = self._next_token
+            self._reservations.add(reservation)
+            return reservation
+
+    def cancel_reservation(self, reservation):
+        with self._condition:
+            self._reservations.discard(reservation)
+            self._condition.notify_all()
+
+    def track_reserved(self, reservation, info, callback=None, label="publish"):
+        """Track a successful Paho submission; completion means confirmed PUBACK."""
+        with self._condition:
+            if reservation not in self._reservations or self._stopped:
+                self._condition.notify_all()
+                return False
+            self._reservations.remove(reservation)
+            self._next_token += 1
+            token = self._next_token
+            self._pending[token] = {
+                "info": info,
+                "callback": callback,
+                "label": str(label),
+                "deadline": time.monotonic() + self.timeout_sec,
+                "completionReported": False,
+            }
+            self._ensure_worker_locked()
+            self._condition.notify_all()
+            return True
+
+    def _ensure_worker_locked(self):
+        if not self.auto_start:
+            return
+        if self._worker is not None and self._worker.is_alive():
+            return
+        self._worker = threading.Thread(target=self._run, daemon=True)
+        self._worker.start()
+
+    @staticmethod
+    def _invoke(entry, confirmed, reason):
+        callback = entry["callback"]
+        if callback is None:
+            return
+        try:
+            callback(bool(confirmed), reason)
+        except Exception as exc:
+            print(f"[MQTT] PUBACK completion callback 오류: {exc}")
+
+    def _complete(self, token, confirmed, reason):
+        with self._condition:
+            entry = self._pending.pop(token, None)
+            self._condition.notify_all()
+        if entry is not None:
+            self._invoke(entry, confirmed, reason)
+        return entry is not None
+
+    def _discard_after_report(self, token):
+        """Release a timed-out slot after Paho finally settles it."""
+        with self._condition:
+            removed = self._pending.pop(token, None)
+            self._condition.notify_all()
+        return removed is not None
+
+    def _report_timeout_without_releasing(self, token, reason):
+        """Report failure once while retaining Paho queue accounting."""
+        with self._condition:
+            entry = self._pending.get(token)
+            if entry is None or entry["completionReported"]:
+                return False
+            entry["completionReported"] = True
+        self._invoke(entry, False, reason)
+        return True
+
+    def check_pending(self, now=None):
+        """Process current confirmations once; exposed for deterministic tests."""
+        current = time.monotonic() if now is None else float(now)
+        with self._condition:
+            snapshot = list(self._pending.items())
+        for token, entry in snapshot:
+            try:
+                confirmed = bool(entry["info"].is_published())
+            except Exception as exc:
+                if entry["completionReported"]:
+                    self._discard_after_report(token)
+                else:
+                    self._complete(token, False, f"PUBACK_ERROR:{exc}")
+                continue
+            if confirmed:
+                if entry["completionReported"]:
+                    # The caller already observed timeout. A late ACK only
+                    # releases bounded queue accounting; it is never success.
+                    self._discard_after_report(token)
+                else:
+                    self._complete(token, True, None)
+            elif current >= entry["deadline"] and not entry["completionReported"]:
+                # Paho has no supported API to cancel one queued QoS publish.
+                # Keep this slot occupied until ACK or disconnect so repeated
+                # timeout/retry cannot grow Paho's queue past tracker bounds.
+                self._report_timeout_without_releasing(token, "PUBACK_TIMEOUT")
+
+    def fail_pending(self, reason):
+        """Fail all tracked requests, for example on MQTT disconnect."""
+        with self._condition:
+            pending = list(self._pending.values())
+            self._pending.clear()
+            self._reservations.clear()
+            self._condition.notify_all()
+        for entry in pending:
+            if not entry["completionReported"]:
+                self._invoke(entry, False, str(reason))
+
+    def _run(self):
+        while True:
+            self.check_pending()
+            with self._condition:
+                if self._stopped:
+                    return
+                self._condition.wait(
+                    self.poll_sec if self._pending else None
+                )
+
+    @property
+    def pending_count(self):
+        with self._condition:
+            return len(self._pending)
+
+
+puback_tracker = PubAckTracker(
+    capacity=MQTT_PUBACK_MAX_PENDING,
+    timeout_sec=MQTT_PUBACK_TIMEOUT_SEC,
+)
+command_puback_tracker = PubAckTracker(
+    capacity=MQTT_COMMAND_PUBACK_MAX_PENDING,
+    timeout_sec=MQTT_PUBACK_TIMEOUT_SEC,
+)
+
+
+class CommandResultCache:
+    """Bounded idempotency ledger for QoS 1 command redelivery."""
+
+    TERMINAL_STATUSES = frozenset(("APPLIED", "FAILED"))
+
+    def __init__(self, capacity=256, ttl_sec=300.0):
+        self.capacity = max(1, int(capacity))
+        self.ttl_sec = max(1.0, float(ttl_sec))
+        self._entries = OrderedDict()
+        self._lock = threading.Lock()
+
+    def _purge_expired(self, now):
+        expired = [command_id for command_id, entry in self._entries.items()
+                   if now - entry["cachedAt"] > self.ttl_sec]
+        for command_id in expired:
+            self._entries.pop(command_id, None)
+
+    def remember(self, context, status, reason=None):
+        if not context or not context.get("commandId"):
+            return
+        entry = {
+            "commandId": context["commandId"],
+            "issuedAt": context["issuedAt"],
+            "gait": context["gait"],
+            "status": status,
+            "reason": reason,
+            "cachedAt": time.monotonic(),
+        }
+        with self._lock:
+            self._purge_expired(entry["cachedAt"])
+            existing = self._entries.get(entry["commandId"])
+            if existing is not None:
+                same_identity = (existing["issuedAt"] == entry["issuedAt"]
+                                 and existing["gait"] == entry["gait"])
+                # A QoS retry or a callback race must never move a terminal
+                # result back to RECEIVED, nor replace the first terminal result.
+                if not same_identity or existing["status"] in self.TERMINAL_STATUSES:
+                    self._entries.move_to_end(entry["commandId"])
+                    return dict(existing)
+            self._entries[entry["commandId"]] = entry
+            self._entries.move_to_end(entry["commandId"])
+            while len(self._entries) > self.capacity:
+                self._entries.popitem(last=False)
+            return dict(entry)
+
+    def get(self, command_id):
+        with self._lock:
+            self._purge_expired(time.monotonic())
+            entry = self._entries.get(command_id)
+            return dict(entry) if entry is not None else None
+
+    def clear(self):
+        with self._lock:
+            self._entries.clear()
+
+
+command_result_cache = CommandResultCache()
+
+
+class CommandResultPublishGate:
+    """Keep terminal results behind their command's RECEIVED submission."""
+
+    def __init__(self, capacity=256, ttl_sec=300.0):
+        self.capacity = max(1, int(capacity))
+        self.ttl_sec = max(1.0, float(ttl_sec))
+        self._entries = OrderedDict()
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def key(context):
+        return (context["commandId"], context["issuedAt"], context["gait"])
+
+    def _purge_locked(self, now):
+        expired = [key for key, entry in self._entries.items()
+                   if now - entry["updatedAt"] > self.ttl_sec]
+        for key in expired:
+            self._entries.pop(key, None)
+
+    def _store_locked(self, key, state, deferred=None):
+        self._entries[key] = {
+            "state": state,
+            "deferred": deferred,
+            "updatedAt": time.monotonic(),
+        }
+        self._entries.move_to_end(key)
+        while len(self._entries) > self.capacity:
+            self._entries.popitem(last=False)
+
+    def begin_received(self, context):
+        key = self.key(context)
+        with self._lock:
+            self._purge_locked(time.monotonic())
+            existing = self._entries.get(key)
+            deferred = existing.get("deferred") if existing is not None else None
+            self._store_locked(key, "PENDING", deferred)
+
+    def finish_received(self, context, submitted):
+        """Return a deferred terminal payload only after RECEIVED was submitted."""
+        key = self.key(context)
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None or entry["state"] != "PENDING":
+                return None
+            deferred = entry["deferred"]
+            self._store_locked(
+                key,
+                "TERMINAL" if submitted and deferred is not None
+                else ("ADMITTED" if submitted else "DENIED"),
+                None if submitted else deferred,
+            )
+            return deferred if submitted else None
+
+    def stage_terminal(self, context, terminal):
+        """Return PUBLISH, DEFERRED or DENIED without blocking a gait callback."""
+        key = self.key(context)
+        with self._lock:
+            self._purge_locked(time.monotonic())
+            entry = self._entries.get(key)
+            if entry is not None and entry["state"] == "PENDING":
+                if entry["deferred"] is None:
+                    entry["deferred"] = terminal
+                entry["updatedAt"] = time.monotonic()
+                return "DEFERRED"
+            if entry is not None and entry["state"] == "DENIED":
+                if entry["deferred"] is None:
+                    entry["deferred"] = terminal
+                entry["updatedAt"] = time.monotonic()
+                return "DENIED"
+            self._store_locked(key, "TERMINAL")
+            return "PUBLISH"
+
+    def clear(self):
+        with self._lock:
+            self._entries.clear()
+
+
+command_result_publish_gate = CommandResultPublishGate()
+
+
+class TerminalResultReservationLedger:
+    """Own pre-admitted terminal tracker tokens without changing public context."""
+
+    def __init__(self):
+        self._tokens = {}
+        self._lock = threading.Lock()
+
+    def put(self, context, token):
+        with self._lock:
+            self._tokens[CommandResultPublishGate.key(context)] = token
+
+    def take(self, context):
+        with self._lock:
+            return self._tokens.pop(CommandResultPublishGate.key(context), None)
+
+    def cancel(self, context, tracker):
+        token = self.take(context)
+        if token is not None:
+            tracker.cancel_reservation(token)
+
+    def clear(self):
+        with self._lock:
+            self._tokens.clear()
+
+
+terminal_result_reservations = TerminalResultReservationLedger()
+
 
 if MQTT_BROKER in {"localhost", "127.0.0.1"}:
     print(
@@ -123,15 +481,20 @@ class RobotMotionController:
         self.ack_generation = None
         self.fault_callback = None
         self.result_callback = None
+        self.stop_applied_callback = None
         self.command_contexts = []
         self.command_context_version = None
         self.applied_command = None
+        self.last_start_error = None
 
     def set_fault_callback(self, callback):
         self.fault_callback = callback
 
     def set_result_callback(self, callback):
         self.result_callback = callback
+
+    def set_stop_applied_callback(self, callback):
+        self.stop_applied_callback = callback
 
     def is_hardware_ready(self):
         with self.connection_lock:
@@ -145,6 +508,8 @@ class RobotMotionController:
             direction = 1.0 if self.command == "TURN_LEFT" else -1.0
             self.heading = (self.heading + direction * self.nominal_turn_rate_dps * elapsed) % 360.0
         elif self.command in {"WALK", "BACKWARD"}:
+            # Logical heading zero follows the camera-mounted front; planner
+            # axis signs are confined to the gait dispatch below.
             direction = 1.0 if self.command == "WALK" else -1.0
             distance = direction * self.nominal_speed_mps * elapsed
             radians = math.radians(self.heading)
@@ -166,6 +531,7 @@ class RobotMotionController:
         with self.connection_lock:
             if self.is_hardware_ready():
                 return True
+            self.last_start_error = None
             connected_serial = None
             ack_generation = None
             try:
@@ -179,6 +545,7 @@ class RobotMotionController:
                     if self.enabled else None
                 )
             except Exception as exc:
+                self.last_start_error = str(exc)
                 if ack_generation is not None:
                     self.ack_tracker.disable(ack_generation)
                 if connected_serial is not None:
@@ -192,16 +559,19 @@ class RobotMotionController:
             self.serial = connected_serial
             self.gait = connected_gait
             self.ack_generation = ack_generation
+            attitude_state.reset()
             self.command = "STOP"
             self.applied_command = "STOP"
             self.command_contexts = []
             self.command_context_version = None
             self.command_received_at = time.monotonic()
+            self.last_start_error = None
             if not self.enabled:
                 print("[Robot] 서기 전용 모드: Arduino standDefault 유지, 보행 명령 비활성화")
             return True
 
     def disconnect_hardware(self, reason):
+        failed_contexts = []
         with self.connection_lock:
             serial_to_close = self.serial
             ack_generation = self.ack_generation
@@ -212,8 +582,10 @@ class RobotMotionController:
             self.worker_started = False
             self.worker_generation += 1
             self.ack_tracker.disable(ack_generation)
+            attitude_state.reset()
             with self.condition:
                 self.command = "STOP"
+                failed_contexts = list(self.command_contexts)
                 self.command_contexts = []
                 self.command_context_version = None
                 self.command_version += 1
@@ -223,6 +595,9 @@ class RobotMotionController:
                 serial_to_close.close()
             except Exception as close_exc:
                 print(f"[Robot] 시리얼 연결 종료 실패: {close_exc}")
+        if self.result_callback is not None:
+            for context in failed_contexts:
+                self.result_callback(context, "FAILED", "HARDWARE_DISCONNECTED")
         print(f"[Robot] 아두이노 연결 해제: {reason}")
 
     def start_worker(self):
@@ -300,6 +675,13 @@ class RobotMotionController:
         with self.condition:
             return self.applied_command == command
 
+    def is_motion_state_unconfirmed(self):
+        """True unless requested and last-applied states are both known STOP."""
+        if not self.is_hardware_ready():
+            return False
+        with self.condition:
+            return not (self.command == "STOP" and self.applied_command == "STOP")
+
     def _run(self, generation):
         last_stopped = False
         while self.running and generation == self.worker_generation:
@@ -307,20 +689,36 @@ class RobotMotionController:
                 command = self.command
                 version = self.command_version
                 if command == "STOP" and last_stopped:
-                    self.condition.wait()
-                    continue
+                    # With compensation disabled, preserve the legacy idle path
+                    # exactly: no periodic serial frames while stopped. When it
+                    # is enabled, the worker must keep evaluating fresh/stale
+                    # attitude so a stale correction is physically slewed back
+                    # to neutral instead of remaining latched in the servos.
+                    if not self.gait.posture_enabled:
+                        self.condition.wait()
+                        continue
 
             try:
                 cancelled = lambda: self._command_changed(version)
                 completed = False
                 if command == "STOP":
-                    completed = self.gait.stand(cancelled)
+                    completed = (
+                        self.gait.level_stand_once(stop_requested=cancelled)
+                        if last_stopped and self.gait.posture_enabled
+                        else self.gait.stand(cancelled)
+                    )
                     last_stopped = completed
                 elif command == "WALK":
-                    completed = self.gait.step(direction=1.0, stop_requested=cancelled)
+                    completed = self.gait.step(
+                        direction=CAMERA_FORWARD_DIRECTION,
+                        stop_requested=cancelled,
+                    )
                     last_stopped = False
                 elif command == "BACKWARD":
-                    completed = self.gait.step(direction=-1.0, stop_requested=cancelled)
+                    completed = self.gait.step(
+                        direction=CAMERA_BACKWARD_DIRECTION,
+                        stop_requested=cancelled,
+                    )
                     last_stopped = False
                 elif command == "TURN_LEFT":
                     completed = self.gait.turn(clockwise=False, stop_requested=cancelled)
@@ -339,6 +737,8 @@ class RobotMotionController:
                     if self.result_callback is not None:
                         for context in completed_contexts:
                             self.result_callback(context, "APPLIED")
+                    if command == "STOP" and self.stop_applied_callback is not None:
+                        self.stop_applied_callback()
             except Exception as exc:
                 print(f"[Robot] 명령 실행 실패: {exc}")
                 with self.connection_lock:
@@ -392,6 +792,37 @@ robot_motion = RobotMotionController(
 )
 
 
+class SerialLineAccumulator:
+    """Turn arbitrary serial chunks into bounded, newline-delimited records."""
+
+    def __init__(self, max_line_bytes=1024):
+        self.max_line_bytes = max_line_bytes
+        self.buffer = bytearray()
+        self.discard_until_newline = False
+
+    def feed(self, chunk):
+        lines = []
+        for value in chunk:
+            if value == ord("\n"):
+                if not self.discard_until_newline and self.buffer:
+                    lines.append(
+                        bytes(self.buffer).rstrip(b"\r").decode(
+                            "ascii", errors="replace"
+                        )
+                    )
+                self.buffer.clear()
+                self.discard_until_newline = False
+                continue
+            if self.discard_until_newline:
+                continue
+            if len(self.buffer) >= self.max_line_bytes:
+                self.buffer.clear()
+                self.discard_until_newline = True
+                continue
+            self.buffer.append(value)
+        return lines
+
+
 class ArduinoSensorReceiver:
     def __init__(self, ser, ack_tracker, connection_generation,
                  fault_callback=None):
@@ -401,8 +832,7 @@ class ArduinoSensorReceiver:
         self.fault_callback = fault_callback
         self.running = False
         self.last_receive_at = time.monotonic()
-        self.pending_sensor_payload = ""
-        self.pending_sensor_active = False
+        self.line_accumulator = SerialLineAccumulator()
 
     def start(self):
         if self.serial is None:
@@ -427,67 +857,123 @@ class ArduinoSensorReceiver:
                 return
 
             if not raw:
-                now = time.monotonic()
-                if now - self.last_receive_at >= 5:
-                    print(
-                        f"[Sensor] 5초 동안 수신 데이터 없음 | "
-                        f"port={self.serial.port} "
-                        f"open={self.serial.is_open} "
-                        f"waiting={self.serial.in_waiting}",
-                        flush=True,
-                    )
-                    if self.fault_callback is not None:
-                        self.fault_callback("5초 동안 Arduino 데이터와 ACK를 수신하지 못함")
+                if self._protocol_watchdog_expired():
                     return
                 continue
 
-            self.last_receive_at = time.monotonic()
-            line = raw.decode("ascii", errors="replace").strip()
-            if not line:
-                continue
+            valid_record_received = False
+            for line in self.line_accumulator.feed(raw):
+                if self._handle_line(line):
+                    valid_record_received = True
+                if not self.running:
+                    # A latched hardware fault may share a serial read with
+                    # later records.  Do not dispatch anything after it.
+                    break
+            if valid_record_received:
+                # Raw bytes alone are not proof that the Arduino protocol is
+                # alive.  Only a complete ACK/IMU/SENSOR record may feed the
+                # reconnect watchdog, otherwise continuous line noise can
+                # mask a dead or desynchronised controller indefinitely.
+                self.last_receive_at = time.monotonic()
+            elif self._protocol_watchdog_expired():
+                return
 
-            if self.ack_tracker.feed_line(line, self.connection_generation):
-                continue
-            print(f"[Serial RX] {line}", flush=True)
+    def _protocol_watchdog_expired(self):
+        if time.monotonic() - self.last_receive_at < 5:
+            return False
+        print(
+            f"[Sensor] 5초 동안 유효한 protocol record 없음 | "
+            f"port={self.serial.port} "
+            f"open={self.serial.is_open} "
+            f"waiting={self.serial.in_waiting}",
+            flush=True,
+        )
+        self.running = False
+        if self.fault_callback is not None:
+            self.fault_callback("5초 동안 Arduino 데이터와 ACK를 수신하지 못함")
+        return True
 
-            sensor_marker = line.find("SENSOR:")
-            if sensor_marker >= 0:
-                self.pending_sensor_payload = line[sensor_marker + len("SENSOR:"):]
-                self.pending_sensor_active = True
-            elif self.pending_sensor_active:
-                self.pending_sensor_payload += line
-            else:
-                continue
+    def _handle_line(self, line):
+        if self.ack_tracker.feed_line(line, self.connection_generation):
+            return True
 
-            payload = extract_first_json_object(self.pending_sensor_payload)
-            if payload is None:
-                print(
-                    "[Sensor] SENSOR payload 대기 중: "
-                    f"{self.pending_sensor_payload!r}"
-                )
-                if len(self.pending_sensor_payload) > 512:
-                    print("[Sensor] SENSOR payload 버퍼 초과, 폐기")
-                    self.pending_sensor_payload = ""
-                    self.pending_sensor_active = False
-                continue
+        if line in {
+                "STATUS:SERIAL_TIMEOUT:MOTION_HOLD_LATCHED",
+                "STATUS:SERIAL_TIMEOUT:MOTION_HOLD_LATCH_PERSIST_FAILED",
+        }:
+            self.running = False
+            if self.fault_callback is not None:
+                reason = "Arduino SERIAL_TIMEOUT_LATCHED 감지"
+                if line.endswith("PERSIST_FAILED"):
+                    reason = "Arduino SERIAL_TIMEOUT_LATCH 저장 실패 감지"
+                self.fault_callback(reason)
+            return False
 
-            self.pending_sensor_payload = ""
-            self.pending_sensor_active = False
-            self._publish_sensor_line(payload)
+        if line.startswith("IMU:"):
+            payload = line[len("IMU:"):]
+            try:
+                data = json.loads(payload)
+            except json.JSONDecodeError as exc:
+                print(f"[IMU] JSON 파싱 실패: {exc} payload={payload!r}")
+                return False
+            if not isinstance(data, dict):
+                print(f"[IMU] 자세 payload 형식/순서 오류, 폐기: {payload!r}")
+                return False
+            bus_fault = data.get("busFault", False)
+            if not isinstance(bus_fault, bool):
+                print(f"[IMU] busFault 형식 오류, 폐기: {payload!r}")
+                return False
+            if bus_fault:
+                self._notify_i2c_fault()
+                return False
+            accepted = attitude_state.update(data)
+            if not accepted:
+                print(f"[IMU] 자세 payload 형식/순서 오류, 폐기: {payload!r}")
+            return accepted
+
+        print(f"[Serial RX] {line}", flush=True)
+        if line.startswith("SENSOR:"):
+            return self._publish_sensor_line(line[len("SENSOR:"):])
+        return False
 
     def _publish_sensor_line(self, payload):
         try:
             data = json.loads(payload)
         except json.JSONDecodeError as exc:
             print(f"[Sensor] JSON 파싱 실패: {exc} payload={payload!r}")
-            return
+            return False
+
+        if not isinstance(data, dict):
+            print(f"[Sensor] sensor payload는 JSON 객체여야 함: {payload!r}")
+            return False
+        posture = data.get("posture")
+        if posture is not None:
+            if not isinstance(posture, dict):
+                print(f"[Sensor] posture payload 형식 오류, 폐기: {payload!r}")
+                return False
+            bus_fault = posture.get("busFault", False)
+            if not isinstance(bus_fault, bool):
+                print(f"[Sensor] posture.busFault 형식 오류, 폐기: {payload!r}")
+                return False
+            if bus_fault:
+                self._notify_i2c_fault()
+                return False
 
         try:
             sensor_data = normalize_sensor_payload(data)
         except (TypeError, ValueError) as exc:
             print(f"[Sensor] 센서 payload 형식 오류, 폐기: {exc} payload={payload!r}")
-            return
+            return False
         publish_sensor_data(sensor_data)
+        return True
+
+    def _notify_i2c_fault(self):
+        # Stop accepting this generation immediately.  The manager closes the
+        # serial link and reconnects, but the Arduino's latch deliberately
+        # refuses HELLO until the shared I2C hardware has been rebooted.
+        self.running = False
+        if self.fault_callback is not None:
+            self.fault_callback("Arduino I2C timeout latch 감지")
 
 
 def extract_first_json_object(text):
@@ -529,14 +1015,121 @@ def extract_first_json_object(text):
 
 class HardwareSupervisor:
     RETRY_INTERVAL_SEC = 5.0
+    HARDWARE_LOCKOUT_MARKERS = (
+        "Arduino I2C timeout latch 감지",
+        "Arduino HELLO 거부: I2C_TIMEOUT",
+        "SERIAL_TIMEOUT_LATCHED",
+        "SERIAL_TIMEOUT_LATCH 저장 실패",
+        "motion state unconfirmed",
+    )
+    PROTOCOL_LOSS_MARKERS = (
+        "5초 동안 Arduino 데이터와 ACK를 수신하지 못함",
+        "시리얼 읽기 실패",
+    )
 
-    def __init__(self, motion_controller, ack_tracker):
+    def __init__(self, motion_controller, ack_tracker, lockout_path=None):
         self.motion_controller = motion_controller
         self.ack_tracker = ack_tracker
         self.running = False
         self.wake_event = threading.Event()
         self.receiver = None
+        self._lockout_path = Path(lockout_path) if lockout_path else None
+        self._hardware_lockout_reason = self._load_persistent_lockout()
+        self._motion_guard_active = False
+        self._lockout_lock = threading.Lock()
         self.motion_controller.set_fault_callback(self.report_failure)
+
+    @property
+    def hardware_lockout_reason(self):
+        with self._lockout_lock:
+            return self._hardware_lockout_reason
+
+    @classmethod
+    def _is_hardware_lockout_reason(cls, reason):
+        text = str(reason)
+        return any(marker in text for marker in cls.HARDWARE_LOCKOUT_MARKERS)
+
+    def _load_persistent_lockout(self):
+        if self._lockout_path is None:
+            return None
+        try:
+            reason = self._lockout_path.read_text(encoding="utf-8").strip()
+            return reason[:200] if reason else None
+        except FileNotFoundError:
+            try:
+                self._lockout_path.parent.mkdir(parents=True, exist_ok=True)
+                probe = self._lockout_path.with_name(
+                    f".{self._lockout_path.name}.probe-{os.getpid()}"
+                )
+                probe.write_text("probe\n", encoding="utf-8")
+                probe.unlink()
+                return None
+            except OSError as exc:
+                return f"hardware lockout storage unavailable: {exc}"[:200]
+        except OSError as exc:
+            return f"hardware lockout record unreadable: {exc}"[:200]
+
+    def _persist_lockout(self, reason):
+        if self._lockout_path is None:
+            return False
+        try:
+            self._lockout_path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = self._lockout_path.with_suffix(".tmp")
+            with temporary.open("w", encoding="utf-8") as handle:
+                handle.write(str(reason)[:200] + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            temporary.replace(self._lockout_path)
+            directory_fd = os.open(self._lockout_path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+            return self._lockout_path.read_text(encoding="utf-8").strip() \
+                == str(reason)[:200]
+        except OSError as exc:
+            print(f"[Robot] hardware lockout 영속화 실패: {exc}")
+            return False
+
+    def arm_motion_guard(self, context):
+        """Durably record uncertainty before any non-STOP motion can start."""
+        with self._lockout_lock:
+            if self._hardware_lockout_reason is not None:
+                return False
+            if self._motion_guard_active:
+                return True
+            reason = f"MOTION_GUARD:{context['commandId']}"
+            self._motion_guard_active = self._persist_lockout(reason)
+            return self._motion_guard_active
+
+    def clear_motion_guard(self):
+        """Clear only after a physical STOP has been confirmed applied."""
+        with self._lockout_lock:
+            if self._hardware_lockout_reason is not None or self._lockout_path is None:
+                return False
+            try:
+                self._lockout_path.unlink(missing_ok=True)
+                directory_fd = os.open(self._lockout_path.parent, os.O_RDONLY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
+                cleared = not self._lockout_path.exists()
+                if cleared:
+                    self._motion_guard_active = False
+                return cleared
+            except OSError as exc:
+                print(f"[Robot] motion guard 해제 실패: {exc}")
+                return False
+
+    def _latch_hardware_lockout(self, reason):
+        with self._lockout_lock:
+            if self._hardware_lockout_reason is None:
+                self._hardware_lockout_reason = str(reason)
+                if self._lockout_path is not None \
+                        and not self._persist_lockout(self._hardware_lockout_reason):
+                    print("[Robot] 기존 motion guard를 유지하고 재연결을 금지합니다.")
+            return self._hardware_lockout_reason
 
     def start(self):
         if self.running:
@@ -549,6 +1142,14 @@ class HardwareSupervisor:
         if source_serial is not None and source_serial is not self.motion_controller.serial:
             print(f"[Robot] 이미 교체된 시리얼 연결의 오류 무시: {reason}")
             return
+        if self.motion_controller.is_motion_state_unconfirmed() \
+                and not self._is_hardware_lockout_reason(reason):
+            reason = (
+                "Arduino transport/control failure while motion state unconfirmed: "
+                f"{reason}"
+            )[:200]
+        if self._is_hardware_lockout_reason(reason):
+            reason = self._latch_hardware_lockout(reason)
         self.motion_controller.disconnect_hardware(reason)
         publish_robot_status("ERROR", reason)
         self.wake_event.set()
@@ -557,7 +1158,12 @@ class HardwareSupervisor:
         while self.running:
             try:
                 if not self.motion_controller.is_hardware_ready():
-                    if self.motion_controller.start():
+                    lockout_reason = self.hardware_lockout_reason
+                    if lockout_reason is not None:
+                        # Opening a Mega serial port can toggle DTR and reboot it.
+                        # Never let an in-process retry clear a hardware safety latch.
+                        pass
+                    elif self.motion_controller.start():
                         connected_serial = self.motion_controller.serial
                         self.receiver = ArduinoSensorReceiver(
                             connected_serial,
@@ -570,7 +1176,14 @@ class HardwareSupervisor:
                         self.motion_controller.start_worker()
                         publish_robot_status("ONLINE")
                     else:
-                        publish_robot_status("ERROR", "Arduino 연결 실패")
+                        start_error = getattr(
+                            self.motion_controller, "last_start_error", None
+                        )
+                        if self._is_hardware_lockout_reason(start_error):
+                            start_error = self._latch_hardware_lockout(start_error)
+                            publish_robot_status("ERROR", start_error)
+                        else:
+                            publish_robot_status("ERROR", "Arduino 연결 실패")
             except Exception as exc:
                 reason = f"Arduino 연결 감시 오류: {exc}"
                 self.motion_controller.disconnect_hardware(reason)
@@ -580,43 +1193,140 @@ class HardwareSupervisor:
             self.wake_event.clear()
 
 
-hardware_supervisor = HardwareSupervisor(robot_motion, frame_ack_tracker)
+hardware_supervisor = HardwareSupervisor(
+    robot_motion, frame_ack_tracker, HARDWARE_LOCKOUT_FILE
+)
+robot_motion.set_stop_applied_callback(hardware_supervisor.clear_motion_guard)
+
+
+COMPENSATION_STATES = frozenset(
+    ("DISABLED", "ACTIVE", "STALE", "INVALID", "DEGRADED")
+)
+
+
+def compensation_diagnostic_payload():
+    """Return a fail-closed, JSON-safe view of the correction actually used."""
+    invalid = {
+        # A malformed/unavailable diagnostic is an enabled control path whose
+        # state cannot be proven, not a user-requested DISABLED snapshot.
+        "compensationEnabled": True,
+        "compensationState": "INVALID",
+        "compensationScale": 0.0,
+        "appliedRoll": 0.0,
+        "appliedPitch": 0.0,
+    }
+    try:
+        snapshot = posture_diagnostics.snapshot()
+        enabled = snapshot.enabled
+        state = snapshot.state
+        numeric = (snapshot.scale, snapshot.roll_deg, snapshot.pitch_deg)
+        if (not isinstance(enabled, bool) or state not in COMPENSATION_STATES
+                or any(isinstance(value, bool)
+                       or not isinstance(value, (int, float))
+                       or not math.isfinite(float(value)) for value in numeric)):
+            return invalid
+        scale, roll, pitch = (float(value) for value in numeric)
+        if not 0.0 <= scale <= 1.0:
+            return invalid
+        if (not enabled and (state != "DISABLED" or scale != 0.0
+                             or roll != 0.0 or pitch != 0.0)) \
+                or (enabled and state == "DISABLED"):
+            return invalid
+        return {
+            "compensationEnabled": enabled,
+            "compensationState": state,
+            "compensationScale": scale,
+            "appliedRoll": roll,
+            "appliedPitch": pitch,
+        }
+    except (AttributeError, TypeError, ValueError):
+        return invalid
 
 
 def normalize_sensor_payload(data):
     position = robot_motion.position_snapshot()
-    return build_sensor_payload(
+    sensor_data = build_sensor_payload(
         data,
         ROBOT_ID,
         int(time.time() * 1000),
         position,
     )
+    raw_posture = sensor_data.get("posture")
+    posture = dict(raw_posture) if isinstance(raw_posture, dict) else {}
+    posture.update(compensation_diagnostic_payload())
+    sensor_data["posture"] = posture
+    return sensor_data
 
 
-def publish_sensor_data(sensor_data):
+def _publish_qos1(topic, payload, *, retain=False, label="publish",
+                  completion=None, tracker=None, reservation=None):
+    """Submit without blocking; completion is called only after tracking ends."""
+    ack_tracker = puback_tracker if tracker is None else tracker
     if not mqtt_connected.is_set():
-        print(
-            f"[MQTT] 센서 발행 실패: 브로커 {MQTT_BROKER}:{MQTT_PORT}에 연결되지 않음"
+        if reservation is not None:
+            ack_tracker.cancel_reservation(reservation)
+        mqtt_publish_confirmed.clear()
+        print(f"[MQTT] {label} 제출 실패: 브로커 연결 안 됨")
+        return False
+    if reservation is None:
+        reservation = ack_tracker.reserve()
+    if reservation is None:
+        mqtt_publish_confirmed.clear()
+        print(f"[MQTT] {label} 제출 실패: PUBACK 추적 용량 초과")
+        return False
+    if not mqtt_connected.is_set():
+        ack_tracker.cancel_reservation(reservation)
+        mqtt_publish_confirmed.clear()
+        print(f"[MQTT] {label} 제출 실패: 발행 직전 연결 끊김")
+        return False
+    try:
+        result = mqtt_client.publish(
+            topic,
+            payload,
+            qos=1,
+            retain=retain,
         )
+    except Exception as exc:
+        ack_tracker.cancel_reservation(reservation)
+        mqtt_publish_confirmed.clear()
+        print(f"[MQTT] {label} 제출 예외: {exc}")
         return False
-
-    result = mqtt_client.publish(
-        MQTT_TOPIC_SENSORS,
-        json.dumps(sensor_data, separators=(",", ":")),
-        qos=1,
-    )
     if result.rc != mqtt.MQTT_ERR_SUCCESS:
-        print(f"[MQTT] 센서 발행 실패: rc={result.rc}, topic={MQTT_TOPIC_SENSORS}")
+        ack_tracker.cancel_reservation(reservation)
+        mqtt_publish_confirmed.clear()
+        print(f"[MQTT] {label} 제출 실패: rc={result.rc}, topic={topic}")
         return False
 
-    print(f"[MQTT] Sensor sent: topic={MQTT_TOPIC_SENSORS} data={sensor_data}")
+    def tracked_completion(confirmed, reason):
+        if confirmed:
+            mqtt_publish_confirmed.set()
+            print(f"[MQTT] {label} PUBACK 확인: topic={topic}")
+        else:
+            mqtt_publish_confirmed.clear()
+            print(f"[MQTT] {label} PUBACK 미확인: topic={topic} reason={reason}")
+        if completion is not None:
+            completion(confirmed, reason)
+
+    if not ack_tracker.track_reserved(
+            reservation, result, tracked_completion, label):
+        mqtt_publish_confirmed.clear()
+        print(f"[MQTT] {label} 제출 상태 추적 실패: tracker 종료됨")
+        return False
+    # True means accepted by Paho and registered for asynchronous PUBACK
+    # tracking. It deliberately does not mean that the broker acknowledged it.
+    print(f"[MQTT] {label} 제출: topic={topic} mid={getattr(result, 'mid', None)}")
     return True
 
 
-def publish_person_alert(detection_confidence):
-    if not mqtt_connected.is_set():
-        print("[MQTT] 사람 탐지 alert 발행 보류: 브로커 연결 안 됨")
-        return False
+def publish_sensor_data(sensor_data):
+    return _publish_qos1(
+        MQTT_TOPIC_SENSORS,
+        json.dumps(sensor_data, separators=(",", ":")),
+        label="센서",
+    )
+
+
+def publish_person_alert(detection_confidence, completion=None):
 
     position = robot_motion.position_snapshot()
     payload = {
@@ -627,17 +1337,12 @@ def publish_person_alert(detection_confidence):
         "posY": position["posY"],
         "heading": position["heading"],
     }
-    result = mqtt_client.publish(
+    return _publish_qos1(
         MQTT_TOPIC_ALERT,
         json.dumps(payload, separators=(",", ":")),
-        qos=1,
+        label="사람 탐지 alert",
+        completion=completion,
     )
-    if result.rc != mqtt.MQTT_ERR_SUCCESS:
-        print(f"[MQTT] 사람 탐지 alert 발행 실패: rc={result.rc}")
-        return False
-
-    print(f"[MQTT] 사람 탐지 alert 발행: {payload}")
-    return True
 
 
 def publish_robot_status(status, reason=None):
@@ -650,17 +1355,30 @@ def publish_robot_status(status, reason=None):
     }
     if reason:
         payload["reason"] = str(reason)[:200]
-    result = mqtt_client.publish(
+    return _publish_qos1(
         MQTT_TOPIC_STATUS,
         json.dumps(payload, separators=(",", ":")),
-        qos=1,
         retain=True,
+        label=f"로봇 상태 {status}",
     )
-    return result.rc == mqtt.MQTT_ERR_SUCCESS
 
 
-def publish_command_result(context, status, reason=None):
+def publish_command_result(context, status, reason=None, cache=True):
+    terminal_reservation = None
+    if context and status in CommandResultCache.TERMINAL_STATUSES:
+        terminal_reservation = terminal_result_reservations.take(context)
+    # RECEIVED becomes replayable only after Paho accepted it and the bounded
+    # PUBACK tracker owns the submission. Caching it first would let a QoS
+    # duplicate resurrect a command that never reached set_command().
+    if cache and status != "RECEIVED":
+        cached = command_result_cache.remember(context, status, reason)
+        if cached is not None:
+            context = cached
+            status = cached["status"]
+            reason = cached["reason"]
     if not mqtt_connected.is_set() or not context:
+        if terminal_reservation is not None:
+            command_puback_tracker.cancel_reservation(terminal_reservation)
         return False
     payload = {
         "robotId": ROBOT_ID,
@@ -672,36 +1390,124 @@ def publish_command_result(context, status, reason=None):
     }
     if reason:
         payload["reason"] = str(reason)[:200]
-    result = mqtt_client.publish(
+    terminal = (payload, status, terminal_reservation)
+    if status == "RECEIVED":
+        command_result_publish_gate.begin_received(context)
+        submitted = _submit_command_result_payload(payload, status)
+        if submitted and cache:
+            command_result_cache.remember(context, status, reason)
+        deferred = command_result_publish_gate.finish_received(context, submitted)
+        if deferred is not None:
+            _submit_command_result_payload(*deferred)
+        return submitted
+
+    if status in CommandResultCache.TERMINAL_STATUSES:
+        decision = command_result_publish_gate.stage_terminal(context, terminal)
+        if decision == "DEFERRED":
+            return True
+        if decision == "DENIED":
+            print(
+                f"[MQTT] 명령 terminal 제출 보류: RECEIVED 미제출 "
+                f"commandId={context['commandId']} status={status}"
+            )
+            return False
+    return _submit_command_result_payload(*terminal)
+
+
+def _submit_command_result_payload(payload, status, reservation=None):
+    return _publish_qos1(
         MQTT_TOPIC_COMMAND_RESULTS,
         json.dumps(payload, separators=(",", ":")),
-        qos=1,
+        label=f"명령 결과 {status}",
+        tracker=command_puback_tracker,
+        reservation=reservation,
     )
-    return result.rc == mqtt.MQTT_ERR_SUCCESS
 
 
 robot_motion.set_result_callback(publish_command_result)
 
 
 def on_connect(client, userdata, flags, rc):
-    if rc == 0:
-        mqtt_connected.set()
-        print(f"[MQTT] 브로커 연결 성공: {MQTT_BROKER}:{MQTT_PORT}")
-        client.subscribe(MQTT_TOPIC_COMMANDS, qos=1)
-        if robot_motion.is_hardware_ready():
-            publish_robot_status("ONLINE")
-        else:
-            publish_robot_status("ERROR", "Arduino 연결 대기 중")
-        print(f"[MQTT] Command subscribe: {MQTT_TOPIC_COMMANDS}")
-    else:
+    global mqtt_subscription_mid, mqtt_connection_generation
+    with mqtt_transition_lock:
+        if hardware_supervisor.motion_controller.is_motion_state_unconfirmed():
+            hardware_supervisor._latch_hardware_lockout(
+                "MQTT disconnect while motion state unconfirmed"
+            )
         mqtt_connected.clear()
+        mqtt_publish_confirmed.clear()
+        mqtt_subscription_mid = None
+        mqtt_connection_generation += 1
+    if rc == 0:
+        print(f"[MQTT] 브로커 연결 성공: {MQTT_BROKER}:{MQTT_PORT}")
+        try:
+            result = client.subscribe(MQTT_TOPIC_COMMANDS, qos=1)
+            result_code = result[0] if isinstance(result, tuple) else result
+            mid = result[1] if isinstance(result, tuple) and len(result) > 1 else None
+        except Exception as exc:
+            robot_motion.set_command("STOP")
+            print(f"[MQTT] command 구독 요청 실패: {exc}")
+            return
+        if result_code != mqtt.MQTT_ERR_SUCCESS or mid is None:
+            robot_motion.set_command("STOP")
+            print(f"[MQTT] command 구독 요청 거부: rc={result_code}")
+            return
+        mqtt_subscription_mid = mid
+        print(f"[MQTT] Command SUBACK 대기: {MQTT_TOPIC_COMMANDS} mid={mid}")
+    else:
         robot_motion.set_command("STOP")
         print(f"[MQTT] 브로커 연결 실패: rc={rc}, broker={MQTT_BROKER}:{MQTT_PORT}")
 
 
+def _suback_failed(granted_qos):
+    if not granted_qos:
+        return True
+    for reason in granted_qos:
+        try:
+            if int(reason) >= 128:
+                return True
+        except (TypeError, ValueError):
+            if bool(getattr(reason, "is_failure", True)):
+                return True
+    return False
+
+
+def on_subscribe(client, userdata, mid, granted_qos, *extra):
+    global mqtt_subscription_mid, mqtt_connection_generation
+    if mqtt_subscription_mid is None or mid != mqtt_subscription_mid:
+        print(f"[MQTT] 예상하지 않은 SUBACK 무시: mid={mid}")
+        return
+    mqtt_subscription_mid = None
+    if _suback_failed(granted_qos):
+        mqtt_connected.clear()
+        robot_motion.set_command("STOP")
+        print(f"[MQTT] command SUBACK 거부: qos={granted_qos}")
+        return
+
+    with mqtt_transition_lock:
+        mqtt_connected.set()
+        mqtt_connection_generation += 1
+    print(f"[MQTT] Command subscribe 승인: {MQTT_TOPIC_COMMANDS}")
+    lockout_reason = hardware_supervisor.hardware_lockout_reason
+    if lockout_reason is not None:
+        publish_robot_status("ERROR", lockout_reason)
+    elif robot_motion.is_hardware_ready():
+        publish_robot_status("ONLINE")
+    else:
+        publish_robot_status("ERROR", "Arduino 연결 대기 중")
+
+
 def on_disconnect(client, userdata, rc):
-    mqtt_connected.clear()
-    robot_motion.set_command("STOP")
+    global mqtt_subscription_mid, mqtt_connection_generation
+    with mqtt_transition_lock:
+        mqtt_connected.clear()
+        mqtt_publish_confirmed.clear()
+        mqtt_subscription_mid = None
+        mqtt_connection_generation += 1
+        puback_tracker.fail_pending("MQTT_DISCONNECTED")
+        command_puback_tracker.fail_pending("MQTT_DISCONNECTED")
+        terminal_result_reservations.clear()
+        robot_motion.set_command("STOP")
     print(f"[MQTT] 브로커 연결 끊김: rc={rc}")
 
 
@@ -734,6 +1540,28 @@ def on_message(client, userdata, msg):
             return
         if rejection_context is not None:
             rejection_context["gait"] = normalized_command
+        cached = command_result_cache.get(command_id) if command_id else None
+        if cached is not None:
+            cached_context = {
+                "commandId": cached["commandId"],
+                "issuedAt": cached["issuedAt"],
+                "gait": cached["gait"],
+            }
+            if (cached_context["issuedAt"] == issued_at
+                    and cached_context["gait"] == normalized_command):
+                print(f"[MQTT] QoS 중복 명령 결과 재전송: {command_id}")
+                publish_command_result(
+                    cached_context, cached["status"], cached["reason"], cache=False
+                )
+            else:
+                print(f"[MQTT] commandId 충돌 거부: {command_id}")
+                publish_command_result(
+                    rejection_context,
+                    "FAILED",
+                    "COMMAND_ID_CONFLICT",
+                    cache=False,
+                )
+            return
         now_ms = int(time.time() * 1000)
         if issued_at < now_ms - COMMAND_CLOCK_SKEW_MS \
                 or issued_at > now_ms + COMMAND_CLOCK_SKEW_MS:
@@ -744,19 +1572,73 @@ def on_message(client, userdata, msg):
             print(f"[MQTT] 오래되거나 중복된 명령 무시: {issued_at}")
             publish_command_result(rejection_context, "FAILED", "STALE_COMMAND")
             return
-        last_command_issued_at = issued_at
         context = {
             "commandId": envelope["commandId"] or f"legacy-{issued_at}",
             "issuedAt": issued_at,
             "gait": normalized_command,
         }
-        accepted = robot_motion.set_command(normalized_command, context)
+        # A non-STOP command may move only after its RECEIVED publish and one
+        # terminal-result tracking slot are both admitted. This prevents a
+        # live heartbeat from outlasting command-result backpressure.
+        if normalized_command != "STOP":
+            with mqtt_transition_lock:
+                admitted_generation = mqtt_connection_generation
+                if not mqtt_connected.is_set():
+                    robot_motion.set_command("STOP")
+                    return
+            terminal_reservation = command_puback_tracker.reserve()
+            if terminal_reservation is None:
+                robot_motion.set_command("STOP")
+                print("[MQTT] command-result 용량 부족: 이동 명령 fail-closed 거부")
+                return
+            terminal_result_reservations.put(context, terminal_reservation)
+            if not hardware_supervisor.arm_motion_guard(context):
+                terminal_result_reservations.cancel(
+                    context, command_puback_tracker
+                )
+                robot_motion.set_command("STOP")
+                print("[MQTT] host motion guard 영속화 실패: 이동 명령 거부")
+                return
+            if not publish_command_result(context, "RECEIVED", None):
+                terminal_result_reservations.cancel(
+                    context, command_puback_tracker
+                )
+                robot_motion.set_command("STOP")
+                # set_command(STOP) is asynchronous while a gait is active.
+                # Keep the durable guard until the STOP frame callback proves
+                # the physical state, unless STOP was already applied.
+                if not robot_motion.is_motion_state_unconfirmed():
+                    hardware_supervisor.clear_motion_guard()
+                print("[MQTT] RECEIVED 제출 실패: 이동 명령 fail-closed 거부")
+                return
+            with mqtt_transition_lock:
+                if not mqtt_connected.is_set() \
+                        or mqtt_connection_generation != admitted_generation:
+                    publish_command_result(
+                        context, "FAILED", "MQTT_CONNECTION_EPOCH_CHANGED"
+                    )
+                    print("[MQTT] RECEIVED 뒤 연결 epoch 변경: 이동 명령 거부")
+                    return
+                last_command_issued_at = issued_at
+                accepted = robot_motion.set_command(normalized_command, context)
+            if not accepted:
+                publish_command_result(context, "FAILED", "ARDUINO_NOT_READY")
+            elif robot_motion.is_command_applied(normalized_command):
+                publish_command_result(context, "APPLIED")
+            return
+
+        # STOP remains physical-priority even when result reporting is under
+        # pressure; the backend independently remains inhibited on timeout.
+        with mqtt_transition_lock:
+            last_command_issued_at = issued_at
+            accepted = robot_motion.set_command(normalized_command, context)
         publish_command_result(
             context,
             "RECEIVED" if accepted else "FAILED",
             None if accepted else "ARDUINO_NOT_READY",
         )
         if accepted and robot_motion.is_command_applied(normalized_command):
+            hardware_supervisor.clear_motion_guard()
             publish_command_result(context, "APPLIED")
 
 mqtt_client.will_set(
@@ -767,6 +1649,7 @@ mqtt_client.will_set(
 )
 mqtt_client.reconnect_delay_set(min_delay=1, max_delay=30)
 mqtt_client.on_connect = on_connect
+mqtt_client.on_subscribe = on_subscribe
 mqtt_client.on_disconnect = on_disconnect
 mqtt_client.on_message = on_message
 
@@ -791,6 +1674,9 @@ class VideoStream:
         self.person_missing_frames = 0
         self.last_alert_attempt_at = float("-inf")
         self.last_alert_success_at = float("-inf")
+        self.alert_pending = False
+        self.alert_attempt_token = 0
+        self.alert_state_lock = threading.Lock()
         self.camera = None
         self.camera_ready = False
 
@@ -880,29 +1766,51 @@ class VideoStream:
 
     def _update_person_detection(self, confidence):
         if confidence is not None:
-            self.person_missing_frames = 0
-            if self.person_present:
-                return
-
             now = time.monotonic()
-            if not should_attempt_person_alert(
-                    now,
-                    self.last_alert_success_at,
-                    self.last_alert_attempt_at,
-                    PERSON_ALERT_COOLDOWN_SEC,
-                    PERSON_ALERT_RETRY_SEC):
-                return
-            self.last_alert_attempt_at = now
-            if publish_person_alert(confidence):
-                self.last_alert_success_at = now
-                self.person_present = True
+            with self.alert_state_lock:
+                self.person_missing_frames = 0
+                if self.person_present or self.alert_pending:
+                    return
+                if not should_attempt_person_alert(
+                        now,
+                        self.last_alert_success_at,
+                        self.last_alert_attempt_at,
+                        PERSON_ALERT_COOLDOWN_SEC,
+                        PERSON_ALERT_RETRY_SEC):
+                    return
+                self.last_alert_attempt_at = now
+                self.alert_attempt_token += 1
+                attempt_token = self.alert_attempt_token
+                self.alert_pending = True
+
+            submitted = publish_person_alert(
+                confidence,
+                lambda confirmed, reason, token=attempt_token:
+                    self._complete_person_alert(token, confirmed, reason),
+            )
+            if not submitted:
+                self._complete_person_alert(
+                    attempt_token, False, "PUBLISH_SUBMISSION_FAILED"
+                )
             return
 
-        if self.person_present:
-            self.person_missing_frames += 1
-            if self.person_missing_frames >= 15:
-                self.person_present = False
-                self.person_missing_frames = 0
+        with self.alert_state_lock:
+            if self.person_present:
+                self.person_missing_frames += 1
+                if self.person_missing_frames >= 15:
+                    self.person_present = False
+                    self.person_missing_frames = 0
+
+    def _complete_person_alert(self, attempt_token, confirmed, reason=None):
+        with self.alert_state_lock:
+            if attempt_token != self.alert_attempt_token or not self.alert_pending:
+                return
+            self.alert_pending = False
+            if confirmed:
+                self.last_alert_success_at = time.monotonic()
+                self.person_present = True
+        if not confirmed:
+            print(f"[Video] 사람 탐지 alert 확인 실패, 재시도 예정: {reason}")
 
     def generate(self):
         last_frame_id = -1
@@ -947,11 +1855,20 @@ def health():
     provided_key = request.headers.get("X-Ares-Video-Key", "")
     if not hmac.compare_digest(provided_key, VIDEO_ACCESS_KEY):
         abort(401)
+    camera_ready = bool(video_stream.camera_ready)
+    video_worker = bool(video_stream.running)
+    arduino_ready = bool(robot_motion.is_hardware_ready())
+    mqtt_ready = mqtt_connected.is_set()
+    mqtt_publish_ready = mqtt_publish_confirmed.is_set()
+    healthy = (camera_ready and video_worker and arduino_ready
+               and mqtt_ready and mqtt_publish_ready)
     return {
-        "status": "ok",
-        "camera": video_stream.camera_ready,
-        "arduino": robot_motion.is_hardware_ready(),
-        "videoWorker": video_stream.running,
+        "status": "ok" if healthy else "degraded",
+        "camera": camera_ready,
+        "arduino": arduino_ready,
+        "mqtt": mqtt_ready,
+        "mqttPublishConfirmed": mqtt_publish_ready,
+        "videoWorker": video_worker,
         "yolo": video_stream.yolo_enabled,
     }
 

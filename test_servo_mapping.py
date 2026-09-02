@@ -3,7 +3,8 @@ import unittest
 from pathlib import Path
 
 from IK import solve_all
-from gait import STEPS, TripodGaitPlanner, neutral_foot, to_servo_commands
+from gait import (CAMERA_BACKWARD_DIRECTION, CAMERA_FORWARD_DIRECTION, STEPS,
+                  TripodGaitPlanner, neutral_foot, to_servo_commands)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -123,7 +124,11 @@ class ServoMappingTest(unittest.TestCase):
             planner = TripodGaitPlanner()
             for _ in range(STEPS * 2 * 10):
                 if action in ("forward", "backward"):
-                    _, angles = planner.next_frame(1.0 if action == "forward" else -1.0)
+                    _, angles = planner.next_frame(
+                        CAMERA_FORWARD_DIRECTION
+                        if action == "forward"
+                        else CAMERA_BACKWARD_DIRECTION
+                    )
                 else:
                     _, angles = planner.next_turn_frame(action == "turn-right")
                 commands = to_servo_commands(angles)

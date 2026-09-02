@@ -27,7 +27,7 @@ Tripod Gait 구조
   각도 단위: 도(°), 소수점 1자리
   coxa는 다리별 기본 방향각 대비 상대각으로 전송
 
-다리 번호:
+다리 번호(기존 배선 식별자이며 카메라 기준으로 재명명하지 않음):
   0: LF (Left Front)    3: RF (Right Front)
   1: LM (Left Middle)   4: RM (Right Middle)
   2: LR (Left Rear)     5: RR (Right Rear)
@@ -51,26 +51,45 @@ except ImportError:
 if __package__:
     # pylint: disable-next=relative-beyond-top-level
     from .IK import solve_all
+    from .posture import (
+        PostureCompensator,
+        PostureCorrection,
+        PostureDiagnosticSnapshot,
+        PostureDiagnostics,
+        posture_diagnostics,
+    )
 else:
     from IK import solve_all
+    from posture import (
+        PostureCompensator,
+        PostureCorrection,
+        PostureDiagnosticSnapshot,
+        PostureDiagnostics,
+        posture_diagnostics,
+    )
 
 # ─── 시리얼 설정 ──────────────────────────────────────────────────────────────
 SERIAL_BAUD  = 115200
 SERIAL_TIMEOUT = 1.0
+SERIAL_WRITE_TIMEOUT = 0.25
 
 # ─── 보행 파라미터 ────────────────────────────────────────────────────────────
 STEP_LENGTH  = 40.0    # Antdroid 기본 step=20의 rear↔front 전체 거리 (mm)
-STEP_HEIGHT  = 30.0    # Antdroid Configuration.h의 Gap (mm)
+STEP_HEIGHT  = 25.0    # 저속 실물 보행용 발 들기 높이(mm): 부하·본체 흔들림 완화
 BODY_HEIGHT  = 110.0   # Antdroid Configuration.h의 FootHeight 절댓값 (mm)
 FOOT_DISTANCE = 120.0  # Antdroid Configuration.h의 FootDistance (mm)
+# 실제 ARES는 카메라 장착면이 기존 Antdroid 플래너의 -X 방향에 있다.
+# 다리/채널 이름은 배선 호환성을 위해 유지하되 사용자 명령의 전방은 항상 카메라 쪽이다.
+CAMERA_FORWARD_DIRECTION = -1.0
+CAMERA_BACKWARD_DIRECTION = 1.0
 # ARES.ino applies all 18 PWM targets and then holds the accepted frame for
-# 120 ms.  Keep this as a post-ACK hold so serial parsing and I2C application
-# time cannot shorten the physical pose dwell seen in the validated video.
-FRAME_HOLD_AFTER_ACK_SEC = 0.120
+# 80 ms.  Keep this as a post-ACK hold so serial parsing and I2C application
+# time cannot shorten the physical pose dwell validated on the real robot.
+FRAME_HOLD_AFTER_ACK_SEC = 0.080
 # Backward-compatible name used by the Webots controller as its frame period.
 GAIT_SPEED   = FRAME_HOLD_AFTER_ACK_SEC
-STEPS        = 12      # Swing/Stance 분할 프레임 수
-STAND_STEPS  = 12      # 현재 자세에서 중립 자세까지의 보간 프레임 수
+STEPS        = 18      # 저속 실물 시험용 Swing/Stance 분할 프레임 수
+STAND_STEPS  = 18      # 현재 자세에서 중립 자세까지의 보간 프레임 수
 TURN_ANGLE_DEG = 10.0  # 한 회전 사이클의 발끝 목표 각도
 MAX_JOINT_SPEED_DEG_S = 240.0
 FRAME_ACK_TIMEOUT = 0.25
@@ -86,7 +105,7 @@ GROUP_B = [3, 1, 5]   # RF, LM, RR
 
 # ─── 각 다리 Coxa 관절의 몸체 부착 위치 & 기본 방향각 (도) ──────────────────
 # (body_x, body_y): 몸체 중심 기준 Coxa 위치 (mm)
-# default_angle   : 다리가 뻗는 기본 방향 (0°=앞, 90°=옆, 180°=뒤)
+# default_angle   : 기존 플래너 +X 기준 방향(0°=카메라 반대쪽, 180°=카메라 쪽)
 LEG_CONFIG = [
     # idx  이름   body_x   body_y  default_angle
     (  0,  "LF",   78.0,   55.0,    45.0  ),
@@ -122,38 +141,26 @@ def smooth_progress(t: float) -> float:
     """기존 공개 함수명으로 최소-jer크 보간을 제공한다."""
     return minimum_jerk_progress(t)
 
-def swing_trajectory(start: tuple, end: tuple, t: float,
-                     transfer: tuple | None = None) \
+def swing_trajectory(start: tuple, end: tuple, t: float) \
         -> tuple[float, float, float]:
     """
-    Antdroid antfirm의 transfer 궤적.
+    수평 최소-jer크 이동과 C2 연속 수직 아치를 한 구간에서 함께 계산한다.
 
-    전반부에는 현재 위치에서 중립 XY로 이동하며 Gap만큼 들고, 후반부에는
-    중립 XY에서 목표 위치로 이동하며 내려놓는다. 첫 시작에서는 start와
-    transfer가 같으므로 제자리에서 수직으로 들린다.
+    기존 두 구간 transfer 궤적은 발이 꼭대기에서 속도 0으로 멈춘 뒤 다시
+    출발해 실물에서 계단식으로 보였다. 64*t^3*(1-t)^3 아치는 시작·착지의
+    속도와 가속도가 모두 0이면서 꼭대기에서도 수평 이동을 계속한다.
     """
+    t = max(0.0, min(1.0, t))
+    progress = smooth_progress(t)
     clearance_z = max(start[2], end[2], -BODY_HEIGHT + STEP_HEIGHT)
-    if transfer is None:
-        transfer = (
-            (start[0] + end[0]) * 0.5,
-            (start[1] + end[1]) * 0.5,
-            clearance_z,
-        )
-    transfer_x, transfer_y = transfer[0], transfer[1]
-
-    if t <= 0.5:
-        progress = smooth_progress(t * 2.0)
-        return (
-            start[0] + (transfer_x - start[0]) * progress,
-            start[1] + (transfer_y - start[1]) * progress,
-            start[2] + (clearance_z - start[2]) * progress,
-        )
-
-    progress = smooth_progress((t - 0.5) * 2.0)
+    base_z = start[2] + (end[2] - start[2]) * progress
+    midpoint_z = (start[2] + end[2]) * 0.5
+    lift_height = max(0.0, clearance_z - midpoint_z)
+    lift = lift_height * 64.0 * t ** 3 * (1.0 - t) ** 3
     return (
-        transfer_x + (end[0] - transfer_x) * progress,
-        transfer_y + (end[1] - transfer_y) * progress,
-        clearance_z + (end[2] - clearance_z) * progress,
+        start[0] + (end[0] - start[0]) * progress,
+        start[1] + (end[1] - start[1]) * progress,
+        base_z + lift,
     )
 
 
@@ -178,13 +185,13 @@ def support_trajectory(start: tuple, end: tuple, t: float) \
 
 
 def forward_swing_target(leg_idx: int, direction: float) -> tuple[float, float, float]:
-    """전진/후진 swing 목표. 모든 다리는 몸체 기준 x축으로 같은 방향 이동."""
+    """플래너 X축 swing 목표. 실제 카메라 전진은 음의 direction이다."""
     nx, ny, nz = neutral_foot(leg_idx)
     return nx + direction * STEP_LENGTH * 0.5, ny, nz
 
 
 def forward_stance_target(leg_idx: int, direction: float) -> tuple[float, float, float]:
-    """전진/후진 stance 목표. 지면을 밀기 위해 swing과 반대 방향으로 이동."""
+    """플래너 X축 stance 목표. 지면을 밀기 위해 swing과 반대로 이동."""
     nx, ny, nz = neutral_foot(leg_idx)
     return nx - direction * STEP_LENGTH * 0.5, ny, nz
 
@@ -231,7 +238,12 @@ def connect_serial() -> serial.Serial:
     serial_port = find_serial_port()
     print(f"[Serial] 포트 {serial_port} 연결 중...")
     try:
-        ser = serial.Serial(serial_port, SERIAL_BAUD, timeout=SERIAL_TIMEOUT)
+        ser = serial.Serial(
+            serial_port,
+            SERIAL_BAUD,
+            timeout=SERIAL_TIMEOUT,
+            write_timeout=SERIAL_WRITE_TIMEOUT,
+        )
     except PermissionError as exc:
         raise RuntimeError(
             f"시리얼 포트 권한이 없습니다: {serial_port}. "
@@ -406,8 +418,12 @@ def send_angles(ser: serial.Serial,
         print("[Gait] IK 결과가 안전 범위를 벗어나 프레임 전송을 건너뜀")
         return False
 
-    ser.write(frame.encode("ascii"))
-    ser.flush()
+    encoded = frame.encode("ascii")
+    written = ser.write(encoded)
+    if written is not None and written != len(encoded):
+        raise RuntimeError(
+            f"보행 프레임 시리얼 쓰기 불완전: {written}/{len(encoded)} bytes"
+        )
     if os.getenv("ARES_SERIAL_DEBUG", "false").lower() in ("1", "true", "yes"):
         print(f"[Serial TX] {frame.rstrip()}")
     return True
@@ -494,26 +510,45 @@ class TripodGait:
     def foot_pos(self, value: list[tuple[float, float, float]]) -> None:
         self.planner.foot_pos = value
 
+    @property
+    def posture_enabled(self) -> bool:
+        return self.planner.posture_compensator.enabled
+
     def _send_frame(self, angles, stop_requested=None) -> bool:
         commands = to_servo_commands(angles)
         if commands is None:
+            self.planner.invalidate_posture()
             raise RuntimeError("IK 프레임이 안전 범위를 벗어났습니다.")
 
         sequence = self.sequence
         self.sequence = (self.sequence + 1) & 0x7FFFFFFF
-        if not send_angles(self.ser, angles, sequence):
-            raise RuntimeError("보행 프레임 직렬화에 실패했습니다.")
+        try:
+            if not send_angles(self.ser, angles, sequence):
+                raise RuntimeError("보행 프레임 직렬화에 실패했습니다.")
+        except Exception:
+            self.planner.invalidate_posture()
+            raise
 
         if self.ack_waiter is not None:
-            accepted, reason = self.ack_waiter(sequence, FRAME_ACK_TIMEOUT)
+            try:
+                accepted, reason = self.ack_waiter(sequence, FRAME_ACK_TIMEOUT)
+            except Exception:
+                self.planner.invalidate_posture()
+                raise
             if not accepted:
+                self.planner.invalidate_posture()
                 raise RuntimeError(
                     f"Arduino 프레임 거부/응답 지연: seq={sequence}, reason={reason}"
                 )
+            # Only an Arduino ACK proves that all 18 validated targets reached
+            # the hardware. Planning and serial write alone remain pending.
+            self.planner.commit_posture()
+        else:
+            self.planner.invalidate_posture()
 
-        # ACK means main.ino has validated and applied all 18 joints. With no
-        # ACK waiter (tests/direct use), the completed serial write is the best
-        # available application boundary.
+        # ACK means main.ino has validated and applied all 18 joints. A direct
+        # serial path without an ACK waiter cannot prove hardware application,
+        # so its diagnostic intentionally remains INVALID.
         hold_started_at = time.monotonic()
 
         max_delta = 0.0
@@ -544,12 +579,13 @@ class TripodGait:
                 return False
         return True
 
-    def step(self, direction: float = 1.0, stop_requested=None) -> bool:
+    def step(self, direction: float = CAMERA_FORWARD_DIRECTION,
+             stop_requested=None) -> bool:
         """
         한 Tripod 사이클 실행
-        direction: 1.0=전진, -1.0=후진
+        direction: -1.0=카메라 방향 전진, 1.0=후진
         """
-        action = "WALK" if direction >= 0.0 else "BACKWARD"
+        action = "WALK" if direction < 0.0 else "BACKWARD"
         if not self._prepare_action(action, stop_requested):
             return False
         completed = self._run_frames(
@@ -582,6 +618,13 @@ class TripodGait:
         """들린 발을 먼저 착지시킨 뒤 여섯 발을 최소-jer크로 중립 정렬한다."""
         return self._stand_frames(stop_requested)
 
+    def level_stand_once(self, stop_requested=None) -> bool:
+        """Refresh one compensated neutral-stand frame while STOP is active."""
+        if not self.posture_enabled:
+            return False
+        _, angles = self.planner.level_stand_frame()
+        return self._send_frame(angles, stop_requested)
+
     def turn(self, clockwise: bool = True, stop_requested=None) -> bool:
         """몸 중심 회전 행렬을 사용하는 tripod 제자리 회전."""
         action = "TURN_RIGHT" if clockwise else "TURN_LEFT"
@@ -607,12 +650,127 @@ class TripodGaitPlanner:
 
     PHASES = ((GROUP_A, GROUP_B), (GROUP_B, GROUP_A))
 
-    def __init__(self) -> None:
+    POSTURE_BACKOFF_SCALES = (1.0, 0.75, 0.5, 0.25, 0.0)
+
+    def __init__(self, posture_compensator: PostureCompensator | None = None,
+                 diagnostics: PostureDiagnostics | None = None) -> None:
         self.foot_pos: list[tuple[float, float, float]] = []
         self.last_output_pos: list[tuple[float, float, float]] = []
         self.phase_index = 0
         self.frame_index = 0
+        self.posture_compensator = (
+            posture_compensator
+            if posture_compensator is not None
+            else PostureCompensator()
+        )
+        self.posture_diagnostics = (
+            diagnostics if diagnostics is not None else posture_diagnostics
+        )
+        self.last_posture_correction = PostureCorrection()
+        self.last_posture_scale = 0.0
+        self._pending_posture: PostureDiagnosticSnapshot | None = None
+        if self.posture_compensator.enabled:
+            self.posture_diagnostics.record(
+                enabled=True, state="INVALID", scale=0.0,
+                roll_deg=0.0, pitch_deg=0.0,
+            )
+        else:
+            self.posture_diagnostics.record(
+                enabled=False, state="DISABLED", scale=0.0,
+                roll_deg=0.0, pitch_deg=0.0,
+            )
         self.reset()
+
+    def posture_snapshot(self):
+        """Return the latest atomically recorded, actually applied correction."""
+        return self.posture_diagnostics.snapshot()
+
+    def _set_pending_posture(self, correction: PostureCorrection,
+                             scale: float) -> None:
+        # Sensor health is the root cause and therefore outranks IK degradation.
+        if correction.state in ("STALE", "INVALID"):
+            state = correction.state
+        elif correction.state == "ACTIVE" and scale < 1.0:
+            state = "DEGRADED"
+        else:
+            state = correction.state
+        if state not in ("ACTIVE", "STALE", "INVALID", "DEGRADED"):
+            state = "INVALID"
+        self._pending_posture = PostureDiagnosticSnapshot(
+            enabled=True,
+            state=state,
+            scale=scale,
+            roll_deg=correction.roll_deg * scale,
+            pitch_deg=correction.pitch_deg * scale,
+        )
+
+    def commit_posture(self) -> None:
+        """Publish pending compensation only after the matching Arduino ACK."""
+        pending = self._pending_posture
+        self._pending_posture = None
+        if pending is None:
+            self.invalidate_posture()
+            return
+        self.posture_diagnostics.record(
+            enabled=pending.enabled,
+            state=pending.state,
+            scale=pending.scale,
+            roll_deg=pending.roll_deg,
+            pitch_deg=pending.pitch_deg,
+        )
+
+    def invalidate_posture(self) -> None:
+        """Mark control invalid while retaining the last ACK-proven correction."""
+        self._pending_posture = None
+        if self.posture_compensator.enabled:
+            previous = self.posture_diagnostics.snapshot()
+            self.posture_diagnostics.record(
+                enabled=True, state="INVALID",
+                scale=previous.scale if previous.enabled else 0.0,
+                roll_deg=previous.roll_deg if previous.enabled else 0.0,
+                pitch_deg=previous.pitch_deg if previous.enabled else 0.0,
+            )
+        else:
+            self.posture_diagnostics.record(
+                enabled=False, state="DISABLED", scale=0.0,
+                roll_deg=0.0, pitch_deg=0.0,
+            )
+
+    def _solve_positions(self, positions):
+        """Apply posture only to an IK input copy, with safe reachability backoff."""
+        if not self.posture_compensator.enabled:
+            self.last_posture_correction = PostureCorrection()
+            self.last_posture_scale = 0.0
+            self._pending_posture = PostureDiagnosticSnapshot(
+                enabled=False, state="DISABLED", scale=0.0,
+                roll_deg=0.0, pitch_deg=0.0,
+            )
+            return solve_all(positions)
+
+        correction = self.posture_compensator.next_correction()
+        self.last_posture_correction = correction
+        for scale in self.POSTURE_BACKOFF_SCALES:
+            compensated = self.posture_compensator.apply(
+                positions,
+                LEG_CONFIG,
+                correction.scaled(scale),
+            )
+            angles = solve_all(compensated)
+            if to_servo_commands(angles) is not None:
+                self.last_posture_scale = scale
+                self._set_pending_posture(correction, scale)
+                return angles
+
+        # The scale=0 attempt is the unchanged planner frame. Returning its IK
+        # result preserves the existing error path only when even that is unsafe.
+        self.last_posture_scale = 0.0
+        self._set_pending_posture(correction, 0.0)
+        return solve_all(positions)
+
+    def level_stand_frame(self):
+        """Plan one neutral stand target without advancing or resetting gait state."""
+        positions = [neutral_foot(index) for index in range(6)]
+        return positions, self._solve_positions(positions)
 
     def reset(self) -> None:
         self.foot_pos = [neutral_foot(i) for i in range(6)]
@@ -644,7 +802,7 @@ class TripodGaitPlanner:
                 ]
                 self.last_output_pos = list(positions)
                 self.foot_pos = list(positions)
-                yield positions, solve_all(positions)
+                yield positions, self._solve_positions(positions)
         self.reset()
 
     def _next_frame(self, swing_target, stance_target) \
@@ -656,14 +814,14 @@ class TripodGaitPlanner:
 
         for idx in swing_group:
             foot_positions[idx] = swing_trajectory(
-                self.foot_pos[idx], swing_target(idx), t, neutral_foot(idx)
+                self.foot_pos[idx], swing_target(idx), t
             )
         for idx in stance_group:
             foot_positions[idx] = support_trajectory(
                 self.foot_pos[idx], stance_target(idx), t
             )
 
-        angles = solve_all(foot_positions)
+        angles = self._solve_positions(foot_positions)
         self.last_output_pos = list(foot_positions)
         self.frame_index += 1
 
@@ -721,9 +879,9 @@ def run_action(gait: TripodGait, action: str) -> None:
     if action == "stand":
         gait.stand()
     elif action == "walk":
-        gait.step(direction=1.0)
+        gait.step(direction=CAMERA_FORWARD_DIRECTION)
     elif action == "backward":
-        gait.step(direction=-1.0)
+        gait.step(direction=CAMERA_BACKWARD_DIRECTION)
     elif action == "turn-left":
         gait.turn(clockwise=False)
     elif action == "turn-right":
