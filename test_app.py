@@ -313,6 +313,29 @@ class AppCommandProtocolTest(unittest.TestCase):
                     stop_requested=unittest.mock.ANY,
                 )
 
+    def test_strafe_and_arbitrary_vector_commands_use_vector_gait(self):
+        self.assertEqual(
+            "MOVE_VECTOR:0.000,1.000",
+            RUNTIME.normalize_command("STRAFE_LEFT"),
+        )
+        self.assertEqual(
+            "MOVE_VECTOR:-0.707,0.707",
+            RUNTIME.normalize_command("move_vector:-0.707,0.707"),
+        )
+        self.assertIsNone(RUNTIME.normalize_command("MOVE_VECTOR:2,0"))
+
+        controller = self.ready_controller()
+        controller.command = "MOVE_VECTOR:-0.707,0.707"
+        controller.running = True
+        controller.gait.move_vector.side_effect = lambda *_args, **_kwargs: (
+            setattr(controller, "running", False) or True
+        )
+
+        controller._run(controller.worker_generation)
+
+        controller.gait.move_vector.assert_called_once_with(
+            -0.707, 0.707, stop_requested=unittest.mock.ANY)
+
     def test_disabled_posture_keeps_existing_indefinite_stop_wait(self):
         controller = self.ready_controller()
         controller.command = "STOP"

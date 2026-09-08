@@ -27,6 +27,11 @@ def generate_rows(direction: float = 1.0) -> list[list[int]]:
 
 
 def main() -> None:
+    if STEPS != 18:
+        raise RuntimeError(
+            "ARES.ino 시험 테이블은 SAFE 프로필로만 생성하세요: "
+            "ARES_GAIT_PROFILE=SAFE python3 generate_simulation_gait.py"
+        )
     planner_positive_rows = generate_rows(CAMERA_BACKWARD_DIRECTION)
     camera_forward_rows = generate_rows(CAMERA_FORWARD_DIRECTION)
     formatted_forward_rows = "\n".join(

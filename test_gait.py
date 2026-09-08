@@ -11,6 +11,8 @@ from gait import (
     BODY_HEIGHT,
     CAMERA_BACKWARD_DIRECTION,
     CAMERA_FORWARD_DIRECTION,
+    GAIT_PHASE_GROUPS,
+    GAIT_PROFILE_SETTINGS,
     FRAME_HOLD_AFTER_ACK_SEC,
     LEG_CONFIG,
     STEP_HEIGHT,
@@ -20,9 +22,11 @@ from gait import (
     TripodGait,
     TripodGaitPlanner,
     build_angle_frame,
+    canonical_vector_command,
     neutral_foot,
     normalize_degrees,
     perform_handshake,
+    parse_vector_command,
     run_action,
     support_trajectory,
     smooth_progress,
@@ -52,6 +56,43 @@ class FakeSerial:
 
 
 class GaitPlannerTest(unittest.TestCase):
+    @staticmethod
+    def _support_polygon_margin(stance_legs, positions):
+        points = sorted({
+            (
+                LEG_CONFIG[leg][2] + positions[leg][0],
+                LEG_CONFIG[leg][3] + positions[leg][1],
+            )
+            for leg in stance_legs
+        })
+
+        def cross(origin, first, second):
+            return ((first[0] - origin[0]) * (second[1] - origin[1])
+                    - (first[1] - origin[1]) * (second[0] - origin[0]))
+
+        lower = []
+        for point in points:
+            while len(lower) >= 2 and cross(lower[-2], lower[-1], point) <= 0:
+                lower.pop()
+            lower.append(point)
+        upper = []
+        for point in reversed(points):
+            while len(upper) >= 2 and cross(upper[-2], upper[-1], point) <= 0:
+                upper.pop()
+            upper.append(point)
+        hull = lower[:-1] + upper[:-1]
+        area_twice = sum(
+            first[0] * second[1] - second[0] * first[1]
+            for first, second in zip(hull, hull[1:] + hull[:1])
+        )
+        winding = 1.0 if area_twice > 0.0 else -1.0
+        return min(
+            winding * ((second[0] - first[0]) * -first[1]
+                       - (second[1] - first[1]) * -first[0])
+            / math.dist(first, second)
+            for first, second in zip(hull, hull[1:] + hull[:1])
+        )
+
     @staticmethod
     def _body_origin_margin(stance_legs, positions):
         """Signed support-triangle margin under the explicit CoM=(0, 0) proxy."""
@@ -210,6 +251,51 @@ class GaitPlannerTest(unittest.TestCase):
                 self.assertEqual(3, len(payload["L"]))
                 self.assertEqual(3, len(payload["R"]))
 
+    def test_tripod_ripple_and_wave_support_counts_and_safe_vectors(self):
+        expected_support = {"TRIPOD": 3, "RIPPLE": 4, "WAVE": 5}
+        vectors = ((-1.0, 0.0), (0.0, 1.0), (-0.707, 0.707))
+        for mode, groups in GAIT_PHASE_GROUPS.items():
+            planner = TripodGaitPlanner(gait_mode=mode)
+            self.assertEqual(len(groups) * STEPS, planner.cycle_frame_count)
+            self.assertTrue(all(
+                len(stance) == expected_support[mode]
+                for _swing, stance in planner.PHASES
+            ))
+            for x, y in vectors:
+                planner = TripodGaitPlanner(gait_mode=mode)
+                for frame in range(planner.cycle_frame_count * 2):
+                    stance_legs = planner.PHASES[planner.phase_index][1]
+                    positions, angles = planner.next_vector_frame(x, y)
+                    self.assertIsNotNone(
+                        to_servo_commands(angles), (mode, x, y, frame))
+                    self.assertTrue(all(
+                        math.isfinite(value)
+                        for position in positions for value in position
+                    ))
+                    self.assertGreater(
+                        self._support_polygon_margin(stance_legs, positions),
+                        0.0,
+                        (mode, x, y, frame),
+                    )
+
+    def test_vector_command_is_canonical_and_rejects_unsafe_magnitudes(self):
+        self.assertEqual(
+            "MOVE_VECTOR:-0.707,0.707",
+            canonical_vector_command(-0.707, 0.707),
+        )
+        self.assertEqual((-0.707, 0.707), parse_vector_command(
+            "move_vector:-0.707,0.707"))
+        for command in (
+                "MOVE_VECTOR:0,0", "MOVE_VECTOR:2,0",
+                "MOVE_VECTOR:nan,0", "MOVE_VECTOR:0.1"):
+            self.assertIsNone(parse_vector_command(command), command)
+
+    def test_speed_profiles_preserve_safe_mode_and_offer_faster_normal_mode(self):
+        self.assertEqual((18, 0.080), GAIT_PROFILE_SETTINGS["SAFE"])
+        normal_steps, normal_hold = GAIT_PROFILE_SETTINGS["NORMAL"]
+        self.assertLess(normal_steps * 2 * normal_hold, 18 * 2 * 0.080)
+        self.assertGreaterEqual(normal_hold, 0.050)
+
     def test_planned_tripod_support_contains_assumed_body_origin(self):
         """Geometry regression only: the actual robot CoM is not yet measured."""
         observed_minimum = {}
@@ -367,6 +453,13 @@ class GaitPlannerTest(unittest.TestCase):
         gait.reset_mock()
         run_action(gait, "backward")
         gait.step.assert_called_once_with(direction=CAMERA_BACKWARD_DIRECTION)
+
+        gait.reset_mock()
+        run_action(gait, "strafe-left")
+        gait.move_vector.assert_called_once_with(0.0, 1.0)
+        gait.reset_mock()
+        run_action(gait, "vector", -0.6, 0.8)
+        gait.move_vector.assert_called_once_with(-0.6, 0.8)
 
     def test_ares_n_w_and_g_use_camera_forward_gait_table(self):
         source = (

@@ -63,6 +63,9 @@ class AttitudeStateTest(unittest.TestCase):
 
 
 class PostureCompensatorTest(unittest.TestCase):
+    def test_posture_compensation_is_enabled_by_default(self):
+        self.assertTrue(PostureConfig().enabled)
+
     def test_disabled_is_exact_identity(self):
         positions = [neutral_foot(index) for index in range(6)]
         compensator = PostureCompensator(

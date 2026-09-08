@@ -31,7 +31,8 @@ def load_local_env():
 load_local_env()
 
 from gait import (CAMERA_BACKWARD_DIRECTION, CAMERA_FORWARD_DIRECTION,
-                  FrameAckTracker, TripodGait, connect_serial)
+                  FrameAckTracker, TripodGait, canonical_vector_command,
+                  connect_serial, parse_vector_command)
 from posture import attitude_state, posture_diagnostics
 from protocol import (build_sensor_payload, extract_command_envelope,
                       should_attempt_person_alert)
@@ -515,11 +516,26 @@ class RobotMotionController:
             radians = math.radians(self.heading)
             self.pos_x += math.cos(radians) * distance
             self.pos_y += math.sin(radians) * distance
+        else:
+            vector = parse_vector_command(self.command)
+            if vector is not None:
+                planner_x, planner_y = vector
+                # Planner -X is camera-forward; +Y is camera-left.
+                forward = -planner_x
+                left = planner_y
+                scale = math.hypot(forward, left)
+                radians = math.radians(self.heading)
+                distance = self.nominal_speed_mps * scale * elapsed
+                self.pos_x += (math.cos(radians) * forward
+                               - math.sin(radians) * left) * distance / scale
+                self.pos_y += (math.sin(radians) * forward
+                               + math.cos(radians) * left) * distance / scale
 
     def position_snapshot(self):
         with self.condition:
             self._update_position_locked()
-            moving = self.command in {"WALK", "BACKWARD"}
+            moving = (self.command in {"WALK", "BACKWARD"}
+                      or parse_vector_command(self.command) is not None)
             return {
                 "posX": round(self.pos_x, 3),
                 "posY": round(self.pos_y, 3),
@@ -726,6 +742,12 @@ class RobotMotionController:
                 elif command == "TURN_RIGHT":
                     completed = self.gait.turn(clockwise=True, stop_requested=cancelled)
                     last_stopped = False
+                else:
+                    vector = parse_vector_command(command)
+                    if vector is not None:
+                        completed = self.gait.move_vector(
+                            vector[0], vector[1], stop_requested=cancelled)
+                        last_stopped = False
                 if completed:
                     with self.condition:
                         if self.command_version != version:
@@ -775,11 +797,16 @@ def normalize_command(command):
         "A": "TURN_LEFT",
         "RIGHT": "TURN_RIGHT",
         "D": "TURN_RIGHT",
+        "STRAFE_LEFT": canonical_vector_command(0.0, 1.0),
+        "STRAFE_RIGHT": canonical_vector_command(0.0, -1.0),
         "IDLE": "STOP",
         "EMERGENCY_STOP": "STOP",
     }
     value = aliases.get(value, value)
-    return value if value in {"WALK", "BACKWARD", "TURN_LEFT", "TURN_RIGHT", "STOP"} else None
+    if value in {"WALK", "BACKWARD", "TURN_LEFT", "TURN_RIGHT", "STOP"}:
+        return value
+    vector = parse_vector_command(value)
+    return canonical_vector_command(*vector) if vector is not None else None
 
 
 frame_ack_tracker = FrameAckTracker()

@@ -1,6 +1,6 @@
 """
-gait.py - Tripod Gait 보행 패턴 + 아두이노 시리얼 통신
-=========================================================
+gait.py - Tripod/Ripple/Wave 보행 + 벡터 이동 + Arduino 시리얼
+===================================================================
 
 Tripod Gait 구조
 ─────────────────
@@ -16,6 +16,9 @@ Tripod Gait 구조
   │  1  │  SWING   │  STANCE  │
   │  2  │  STANCE  │  SWING   │
   └─────┴──────────┴──────────┘
+
+Ripple은 2개씩, Wave는 1개씩 들어 각각 4개/5개 지지다리를 유지한다.
+`MOVE_VECTOR:x,y`는 같은 위상 계산에 X/Y 발끝 목표를 적용한다.
 
 시리얼 통신 포맷 (라즈베리파이 → 아두이노)
 ───────────────────────────────────────────
@@ -40,6 +43,7 @@ import time
 import math
 import json
 import os
+import re
 import threading
 from glob import glob
 
@@ -82,13 +86,19 @@ FOOT_DISTANCE = 120.0  # Antdroid Configuration.h의 FootDistance (mm)
 # 다리/채널 이름은 배선 호환성을 위해 유지하되 사용자 명령의 전방은 항상 카메라 쪽이다.
 CAMERA_FORWARD_DIRECTION = -1.0
 CAMERA_BACKWARD_DIRECTION = 1.0
-# ARES.ino applies all 18 PWM targets and then holds the accepted frame for
-# 80 ms.  Keep this as a post-ACK hold so serial parsing and I2C application
-# time cannot shorten the physical pose dwell validated on the real robot.
-FRAME_HOLD_AFTER_ACK_SEC = 0.080
+# SAFE preserves the physical-test timing shared with ARES.ino. NORMAL is an
+# opt-in field profile that remains below main.ino's 240 deg/s hard limit; it
+# must be accepted on a body support before loaded operation.
+GAIT_PROFILE = os.getenv("ARES_GAIT_PROFILE", "SAFE").strip().upper()
+GAIT_PROFILE_SETTINGS = {
+    "SAFE": (18, 0.080),
+    "NORMAL": (12, 0.060),
+}
+if GAIT_PROFILE not in GAIT_PROFILE_SETTINGS:
+    raise ValueError("ARES_GAIT_PROFILE must be SAFE or NORMAL")
+STEPS, FRAME_HOLD_AFTER_ACK_SEC = GAIT_PROFILE_SETTINGS[GAIT_PROFILE]
 # Backward-compatible name used by the Webots controller as its frame period.
 GAIT_SPEED   = FRAME_HOLD_AFTER_ACK_SEC
-STEPS        = 18      # 저속 실물 시험용 Swing/Stance 분할 프레임 수
 STAND_STEPS  = 18      # 현재 자세에서 중립 자세까지의 보간 프레임 수
 TURN_ANGLE_DEG = 10.0  # 한 회전 사이클의 발끝 목표 각도
 MAX_JOINT_SPEED_DEG_S = 240.0
@@ -102,6 +112,21 @@ TIBIA_CMD_MIN, TIBIA_CMD_MAX = -85.0, 85.0
 # ─── 다리 그룹 (Tripod Gait) ─────────────────────────────────────────────────
 GROUP_A = [0, 4, 2]   # LF, RM, LR
 GROUP_B = [3, 1, 5]   # RF, LM, RR
+RIPPLE_GROUPS = ((0, 5), (1, 3), (2, 4))
+WAVE_GROUPS = ((0,), (5,), (1,), (3,), (2,), (4,))
+GAIT_PHASE_GROUPS = {
+    "TRIPOD": (tuple(GROUP_A), tuple(GROUP_B)),
+    "RIPPLE": RIPPLE_GROUPS,
+    "WAVE": WAVE_GROUPS,
+}
+DEFAULT_GAIT_MODE = os.getenv("ARES_GAIT_MODE", "TRIPOD").strip().upper()
+if DEFAULT_GAIT_MODE not in GAIT_PHASE_GROUPS:
+    raise ValueError("ARES_GAIT_MODE must be TRIPOD, RIPPLE, or WAVE")
+
+MOVE_VECTOR_PATTERN = re.compile(
+    r"^MOVE_VECTOR:([+-]?(?:\d+(?:\.\d*)?|\.\d+)),"
+    r"([+-]?(?:\d+(?:\.\d*)?|\.\d+))$"
+)
 
 # ─── 각 다리 Coxa 관절의 몸체 부착 위치 & 기본 방향각 (도) ──────────────────
 # (body_x, body_y): 몸체 중심 기준 Coxa 위치 (mm)
@@ -194,6 +219,31 @@ def forward_stance_target(leg_idx: int, direction: float) -> tuple[float, float,
     """플래너 X축 stance 목표. 지면을 밀기 위해 swing과 반대로 이동."""
     nx, ny, nz = neutral_foot(leg_idx)
     return nx - direction * STEP_LENGTH * 0.5, ny, nz
+
+
+def validate_motion_vector(x: float, y: float) -> tuple[float, float]:
+    """Validate a normalized planner vector without silently changing intent."""
+    x = float(x)
+    y = float(y)
+    magnitude = math.hypot(x, y)
+    if not math.isfinite(magnitude) or magnitude < 0.05 or magnitude > 1.000001:
+        raise ValueError("motion vector magnitude must be in [0.05, 1.0]")
+    return x, y
+
+
+def canonical_vector_command(x: float, y: float) -> str:
+    x, y = validate_motion_vector(x, y)
+    return f"MOVE_VECTOR:{x:.3f},{y:.3f}"
+
+
+def parse_vector_command(command: str) -> tuple[float, float] | None:
+    match = MOVE_VECTOR_PATTERN.fullmatch(str(command).strip().upper())
+    if match is None:
+        return None
+    try:
+        return validate_motion_vector(float(match.group(1)), float(match.group(2)))
+    except ValueError:
+        return None
 
 
 def rotated_foot_target(leg_idx: int, angle_deg: float) \
@@ -493,10 +543,11 @@ def normalize_degrees(angle: float) -> float:
 # ─── Tripod Gait 메인 루프 ────────────────────────────────────────────────────
 
 class TripodGait:
-    def __init__(self, ser: serial.Serial, ack_waiter=None):
+    def __init__(self, ser: serial.Serial, ack_waiter=None,
+                 gait_mode: str = DEFAULT_GAIT_MODE):
         self.ser = ser
         self.ack_waiter = ack_waiter
-        self.planner = TripodGaitPlanner()
+        self.planner = TripodGaitPlanner(gait_mode=gait_mode)
         self.sequence = 1
         neutral_angles = solve_all([neutral_foot(i) for i in range(6)])
         self.last_commands = to_servo_commands(neutral_angles)
@@ -590,7 +641,22 @@ class TripodGait:
             return False
         completed = self._run_frames(
             lambda: self.planner.next_frame(direction),
-            STEPS * 2,
+            self.planner.cycle_frame_count,
+            stop_requested,
+        )
+        if completed:
+            self.active_action = action
+        return completed
+
+    def move_vector(self, x: float, y: float, stop_requested=None) -> bool:
+        """Move along an arbitrary normalized planner X/Y vector."""
+        x, y = validate_motion_vector(x, y)
+        action = canonical_vector_command(x, y)
+        if not self._prepare_action(action, stop_requested):
+            return False
+        completed = self._run_frames(
+            lambda: self.planner.next_vector_frame(x, y),
+            self.planner.cycle_frame_count,
             stop_requested,
         )
         if completed:
@@ -632,7 +698,7 @@ class TripodGait:
             return False
         completed = self._run_frames(
             lambda: self.planner.next_turn_frame(clockwise),
-            STEPS * 2,
+            self.planner.cycle_frame_count,
             stop_requested,
         )
         if completed:
@@ -641,7 +707,7 @@ class TripodGait:
 
 
 class TripodGaitPlanner:
-    """Generate tripod-gait frames independently from serial I/O.
+    """Generate selectable tripod/ripple/wave frames independently from I/O.
 
     Simulators such as Webots can call :meth:`next_frame` on their own clock.
     Both the returned foot positions and angles are calculated by this module
@@ -653,7 +719,18 @@ class TripodGaitPlanner:
     POSTURE_BACKOFF_SCALES = (1.0, 0.75, 0.5, 0.25, 0.0)
 
     def __init__(self, posture_compensator: PostureCompensator | None = None,
-                 diagnostics: PostureDiagnostics | None = None) -> None:
+                 diagnostics: PostureDiagnostics | None = None,
+                 gait_mode: str = "TRIPOD") -> None:
+        normalized_mode = str(gait_mode).strip().upper()
+        if normalized_mode not in GAIT_PHASE_GROUPS:
+            raise ValueError("gait_mode must be TRIPOD, RIPPLE, or WAVE")
+        self.gait_mode = normalized_mode
+        self.phase_groups = GAIT_PHASE_GROUPS[normalized_mode]
+        all_legs = frozenset(range(6))
+        self.PHASES = tuple(
+            (group, tuple(sorted(all_legs.difference(group))))
+            for group in self.phase_groups
+        )
         self.foot_pos: list[tuple[float, float, float]] = []
         self.last_output_pos: list[tuple[float, float, float]] = []
         self.phase_index = 0
@@ -680,6 +757,10 @@ class TripodGaitPlanner:
                 roll_deg=0.0, pitch_deg=0.0,
             )
         self.reset()
+
+    @property
+    def cycle_frame_count(self) -> int:
+        return STEPS * len(self.PHASES)
 
     def posture_snapshot(self):
         """Return the latest atomically recorded, actually applied correction."""
@@ -832,14 +913,48 @@ class TripodGaitPlanner:
 
         return foot_positions, angles
 
+    def _vector_support_target(self, leg_idx: int, x: float, y: float) \
+            -> tuple[float, float, float]:
+        """Advance a support foot one share of a full stride, clamped at rear."""
+        neutral = neutral_foot(leg_idx)
+        magnitude = math.hypot(x, y)
+        unit_x, unit_y = x / magnitude, y / magnitude
+        current = self.foot_pos[leg_idx]
+        current_projection = (
+            (current[0] - neutral[0]) * unit_x
+            + (current[1] - neutral[1]) * unit_y
+        )
+        support_phases = max(1, len(self.PHASES) - 1)
+        rear_limit = -STEP_LENGTH * magnitude * 0.5
+        next_projection = max(
+            rear_limit,
+            current_projection - STEP_LENGTH * magnitude / support_phases,
+        )
+        return (
+            neutral[0] + unit_x * next_projection,
+            neutral[1] + unit_y * next_projection,
+            neutral[2],
+        )
+
+    def next_vector_frame(self, x: float, y: float) \
+            -> tuple[list[tuple[float, float, float]],
+                     list[tuple[float, float, float] | None]]:
+        """Return the next frame for any normalized planner X/Y direction."""
+        x, y = validate_motion_vector(x, y)
+        return self._next_frame(
+            lambda idx: (
+                neutral_foot(idx)[0] + x * STEP_LENGTH * 0.5,
+                neutral_foot(idx)[1] + y * STEP_LENGTH * 0.5,
+                neutral_foot(idx)[2],
+            ),
+            lambda idx: self._vector_support_target(idx, x, y),
+        )
+
     def next_frame(self, direction: float = 1.0) \
             -> tuple[list[tuple[float, float, float]],
                      list[tuple[float, float, float] | None]]:
         """Return ``(foot positions, IK angles)`` for the next gait frame."""
-        return self._next_frame(
-            lambda idx: forward_swing_target(idx, direction),
-            lambda idx: forward_stance_target(idx, direction),
-        )
+        return self.next_vector_frame(direction, 0.0)
 
     def next_turn_frame(self, clockwise: bool = True) \
             -> tuple[list[tuple[float, float, float]],
@@ -864,8 +979,19 @@ def parse_args() -> argparse.Namespace:
         "action",
         nargs="?",
         default="stand",
-        choices=("stand", "walk", "backward", "turn-left", "turn-right"),
+        choices=(
+            "stand", "walk", "backward", "strafe-left", "strafe-right",
+            "vector", "turn-left", "turn-right",
+        ),
     )
+    parser.add_argument(
+        "--gait-mode",
+        choices=("TRIPOD", "RIPPLE", "WAVE"),
+        default=DEFAULT_GAIT_MODE,
+        help="보행 위상 방식 (기본값: ARES_GAIT_MODE 또는 TRIPOD)",
+    )
+    parser.add_argument("--vector-x", type=float, help="vector 동작 X (-1~1)")
+    parser.add_argument("--vector-y", type=float, help="vector 동작 Y (-1~1)")
     parser.add_argument(
         "--cycles",
         type=int,
@@ -875,13 +1001,23 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def run_action(gait: TripodGait, action: str) -> None:
+def run_action(gait: TripodGait, action: str,
+               vector_x: float | None = None,
+               vector_y: float | None = None) -> None:
     if action == "stand":
         gait.stand()
     elif action == "walk":
         gait.step(direction=CAMERA_FORWARD_DIRECTION)
     elif action == "backward":
         gait.step(direction=CAMERA_BACKWARD_DIRECTION)
+    elif action == "strafe-left":
+        gait.move_vector(0.0, 1.0)
+    elif action == "strafe-right":
+        gait.move_vector(0.0, -1.0)
+    elif action == "vector":
+        if vector_x is None or vector_y is None:
+            raise ValueError("vector 동작은 --vector-x와 --vector-y가 필요합니다.")
+        gait.move_vector(vector_x, vector_y)
     elif action == "turn-left":
         gait.turn(clockwise=False)
     elif action == "turn-right":
@@ -892,18 +1028,27 @@ if __name__ == "__main__":
     args = parse_args()
     if args.cycles < 0:
         raise SystemExit("--cycles는 0 이상의 값이어야 합니다.")
+    if args.action == "vector":
+        try:
+            validate_motion_vector(args.vector_x, args.vector_y)
+        except (TypeError, ValueError) as exc:
+            raise SystemExit(str(exc)) from exc
 
     ser = connect_serial()
     ack_tracker = FrameAckTracker()
     receiver = SerialLineReceiver(ser, ack_tracker)
     ack_generation = receiver.start()
-    gait = TripodGait(ser, ack_tracker.waiter(ack_generation))
+    gait = TripodGait(
+        ser,
+        ack_tracker.waiter(ack_generation),
+        gait_mode=args.gait_mode,
+    )
 
     try:
         print(f"[Gait] main.ino로 '{args.action}' 각도 전송 시작")
         completed = 0
         while args.cycles == 0 or completed < args.cycles:
-            run_action(gait, args.action)
+            run_action(gait, args.action, args.vector_x, args.vector_y)
             completed += 1
 
     except KeyboardInterrupt:

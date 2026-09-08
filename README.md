@@ -37,6 +37,33 @@ CA 인증서 SAN은 실제 broker hostname과 일치해야 하며 `ARES_MQTT_CA_
 실제 ARES의 전방은 카메라 장착면이다. 기존 Antdroid 플래너 좌표에서 이 방향은 `-1.0`이므로
 `WALK`는 `CAMERA_FORWARD_DIRECTION=-1.0`, `BACKWARD`는 반대인 `1.0`을 사용한다.
 다리 이름과 Arduino 채널 순서는 기존 배선 호환성을 위해 변경하지 않는다.
+
+### 보행 모드·속도·벡터 이동
+
+`ARES_GAIT_MODE`는 `TRIPOD`, `RIPPLE`, `WAVE` 중 하나다. Tripod은 3개,
+Ripple은 2개, Wave는 1개 다리를 한번에 들며 각각 3개, 4개, 5개
+다리로 몸체를 지지한다. 속도는 `ARES_GAIT_PROFILE=SAFE`(18 frame/80 ms)와
+`NORMAL`(12 frame/60 ms) 중 선택한다. NORMAL Tripod의 명목 1주기는 1.44초로
+SAFE의 2.88초보다 2배 빠르지만, 반드시 받침대 위 시험 후 적용한다.
+Pi의 프레임 전송기와 Arduino `main.ino`는 모두 관절당 240°/s 상한을 계속
+적용한다.
+
+MQTT `gait` 필드의 `MOVE_VECTOR:x,y`로 임의 방향을 지정한다. 좌표는
+`-X=카메라 전방`, `+Y=왼쪽`이며 크기 `0.05~1.0`만 받는다. 예:
+
+```text
+MOVE_VECTOR:0.000,1.000     # 왼쪽 평행이동
+MOVE_VECTOR:0.000,-1.000    # 오른쪽 평행이동
+MOVE_VECTOR:-0.707,0.707    # 카메라 전방+왼쪽 대각선
+```
+
+직접 직렬 시험은 다음과 같다.
+
+```bash
+ARES_GAIT_PROFILE=NORMAL python3 gait.py walk --gait-mode TRIPOD --cycles 1
+python3 gait.py strafe-left --gait-mode RIPPLE --cycles 1
+python3 gait.py vector --vector-x -0.6 --vector-y 0.8 --gait-mode WAVE --cycles 1
+```
 모든 QoS 1 발행은 Paho의 로컬 제출 성공과 broker `PUBACK` 성공을 구분한다. 별도 bounded
 tracker가 `ARES_MQTT_PUBACK_TIMEOUT_SEC` 안의 확인만 성공으로 처리하므로 MQTT callback,
 Arduino 수신 및 gait worker를 기다리게 하지 않는다. sensor/status/alert의 추적 용량
@@ -93,8 +120,10 @@ Arduino는 MPU6050을 100 Hz로 읽어 Roll/Pitch를 추정하고, 25 Hz의 최�
 `gait.py`가 기존 IK를 호출하기 직전에만 몸체 역회전 보정을 적용한다. `IK.py`의 링크 길이,
 부호와 관절 계산은 변경하지 않는다.
 
-자세 보정은 기본적으로 꺼져 있다. 로봇을 받침대에 올리고 실제 MPU 축과 장착 방향을
-확인한 뒤에만 `/etc/ares/ares.env`의 `ARES_POSTURE_ENABLED=true`를 사용한다.
+자세 보정은 기본적으로 켜져 있다. 단, 유효하고 0.2초 이내의 MPU 샘플에만
+개입하며 stale/invalid에서는 0도로 복귀한다. 축이 아직 확인되지 않은 실물은
+`ARES_POSTURE_ENABLED=false`로 받침대 시험을 먼저 수행한다. 실제 MPU 축과 장착 방향을
+확인한 뒤 운영 설정을 true로 유지한다.
 Roll/Pitch 방향이 반대라면 각 `*_SIGN`을 `-1`로 바꾼다. 보정은 코드에서 최대
 `3 deg`, 변화율 `8 deg/s`로 제한되며 0.2초 이상 새 샘플이 없거나 invalid이면 이전
 값을 계속 사용하지 않고 0으로 복귀한다. IK 도달 불가 시 보정량을 단계적으로 줄이고,
@@ -109,7 +138,8 @@ Roll/Pitch 방향이 반대라면 각 `*_SIGN`을 `-1`로 바꾼다. 보정은 �
 확정한다. NACK/timeout이면 `INVALID`로 표시하되, 적용각은 0으로 가장하지 않고
 마지막으로 ACK가 확인된 값을 유지한다.
 
-현재 서보 프레임 주기는 80 ms(12.5 Hz)이고 보행 반주기는 18프레임이다. Swing은
+기본 SAFE 서보 프레임 주기는 80 ms(12.5 Hz)이고 보행 위상당 18프레임이다.
+NORMAL은 60 ms와 12프레임을 사용한다. Swing은
 꼭대기에서 정지하지 않는 연속 아치를 사용하지만 전체 제어는 여전히 저속 보행 및 느린
 몸체 수평 보정용이다.
 넘어짐을 막는 고속 동적 균형 제어로 사용하면 안 된다. 실물 활성화 전에는 다음을 확인한다.

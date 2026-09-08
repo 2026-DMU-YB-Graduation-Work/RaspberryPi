@@ -292,6 +292,8 @@ class PostureGaitIntegrationTest(unittest.TestCase):
     def test_disabled_level_stand_keeps_existing_stop_idle(self):
         serial = WriteSerial()
         gait = TripodGait(serial, ack_waiter=lambda *_: (True, None))
+        gait.planner = TripodGaitPlanner(PostureCompensator(
+            config=PostureConfig(enabled=False)))
         self.assertFalse(gait.posture_enabled)
         self.assertFalse(gait.level_stand_once())
         self.assertEqual([], serial.writes)

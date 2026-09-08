@@ -146,7 +146,7 @@ def _env_float(name: str, default: float) -> float:
 
 @dataclass(frozen=True)
 class PostureConfig:
-    enabled: bool = False
+    enabled: bool = True
     roll_sign: float = 1.0
     pitch_sign: float = 1.0
     roll_gain: float = 0.5
@@ -180,7 +180,7 @@ class PostureConfig:
     @classmethod
     def from_env(cls) -> "PostureConfig":
         return cls(
-            enabled=_env_bool("ARES_POSTURE_ENABLED", False),
+            enabled=_env_bool("ARES_POSTURE_ENABLED", True),
             roll_sign=_env_float("ARES_POSTURE_ROLL_SIGN", 1.0),
             pitch_sign=_env_float("ARES_POSTURE_PITCH_SIGN", 1.0),
             roll_gain=_env_float("ARES_POSTURE_ROLL_GAIN", 0.5),
