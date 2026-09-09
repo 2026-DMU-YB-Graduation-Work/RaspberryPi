@@ -461,7 +461,7 @@ class GaitPlannerTest(unittest.TestCase):
         run_action(gait, "vector", -0.6, 0.8)
         gait.move_vector.assert_called_once_with(-0.6, 0.8)
 
-    def test_ares_n_w_and_g_use_camera_forward_gait_table(self):
+    def test_ares_n_w_and_g_use_selected_camera_forward_gait_table(self):
         source = (
             Path(__file__).resolve().parents[1]
             / "Arduino" / "ARES" / "ARES.ino"
@@ -476,9 +476,22 @@ class GaitPlannerTest(unittest.TestCase):
             "bool applySimulationFrame(uint8_t frameIndex)", 1
         )[1].split("bool executeNextSimulationFrame()", 1)[0]
 
-        self.assertIn("SIM_GAIT_CAMERA_FORWARD_COMMANDS", one_cycle)
-        self.assertIn("SIM_GAIT_CAMERA_FORWARD_COMMANDS", single_frame)
-        self.assertNotIn("SIM_GAIT_COMMANDS", single_frame)
+        selection = source.split("void selectGait(uint8_t mode)", 1)[1].split(
+            "Adafruit_PWMServoDriver &driverFor", 1
+        )[0]
+        self.assertRegex(
+            selection,
+            r"selectedGaitCommands\s*=\s*mode == 2\s*\? RIPPLE_COMMANDS"
+            r"\s*: mode == 3\s*\? WAVE_COMMANDS\s*: SIM_GAIT_CAMERA_FORWARD_COMMANDS;",
+        )
+        for body, frame_index in ((one_cycle, "frame"), (single_frame, "frameIndex")):
+            with self.subTest(frame_index=frame_index):
+                self.assertRegex(
+                    body,
+                    r"applySimulationFrameFromTable\(\s*selectedGaitCommands,\s*"
+                    + frame_index + r",\s*selectedGaitFrameCount\)",
+                )
+                self.assertNotIn("SIM_GAIT_COMMANDS", body)
         self.assertIn("executeNextSimulationFrame()", continuous)
 
     def test_webots_uses_camera_forward_frames_and_projection(self):
