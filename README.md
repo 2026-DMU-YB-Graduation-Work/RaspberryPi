@@ -6,7 +6,16 @@
 4. Mosquitto CA 인증서와 로컬 YOLO 모델 파일을 배포한다. 모델은 실행 중 자동 다운로드하지 않는다.
 5. `python3 app.py`를 systemd 서비스로 실행한다.
 
-영상 엔드포인트는 Spring 백엔드가 보내는 `X-Ares-Video-Key` 헤더가 있어야 접근할 수 있다.
+### MQTT 접속 설정
+
+Pi·Jetson은 같은 브로커의 LAN 주소에 연결한다. 예제의 `Dogsign25.local`은 현재 로컬
+브로커 서버 인증서에 있는 이름이며, Pi에서 이 이름이 실제 브로커 LAN IP로 해석되어야 한다.
+백엔드의 `localhost`는 Mosquitto와 같은 PC에서 실행되는 경우를 뜻한다.
+루트 `env.example`은 파일 위치 안내이며 Pi 실행 설정으로 복사하지 않는다.
+Pi는 `ARES_ENV_FILE` 또는 `/etc/ares/ares.env`를 읽지만, 이미 설정된 프로세스 환경변수가 우선한다.
+주소·인증서·이름 해석 확인 방법은 [MQTT 설정 안내](../docs/mqtt-configuration.md)를 따른다.
+
+영상 엔드포인트는 Jetson이 보내는 `X-Ares-Video-Key` 헤더가 있어야 접근할 수 있다.
 MQTT TLS와 사용자 인증은 기본적으로 필수이며, 로봇별 topic ACL도 Mosquitto에서 설정해야 한다.
 
 권장 Mosquitto ACL은 backend와 robot 계정을 분리한다. robot username을 robotId와 같게
@@ -28,15 +37,22 @@ pattern write hexapod/%u/command-result
 ```
 
 익명 접속은 끄고 robot 계정의 다른 robotId topic 접근이 거부되는지 음성 테스트한다.
-CA 인증서 SAN은 실제 broker hostname과 일치해야 하며 `ARES_MQTT_CA_CERT`는 서비스
+브로커 서버 인증서 SAN은 실제 broker hostname과 일치해야 하며 `ARES_MQTT_CA_CERT`는 서비스
 계정만 읽을 수 있게 한다.
 
 명령은 `commandId`, `gait`, `issuedAt`을 사용한다. Pi는 유효 명령에 `RECEIVED`, 해당
-보행 frame의 Arduino ACK 확인에 `APPLIED`, NACK/timeout/하드웨어 오류에 `FAILED`를
+전환 정렬 후 첫 이동 frame의 Arduino ACK 확인에 `APPLIED`, NACK/timeout/하드웨어 오류에 `FAILED`를
 `hexapod/{robotId}/command-result`로 발행한다. 센서 `timestamp`는 Pi 측 측정 시각이다.
 실제 ARES의 전방은 카메라 장착면이다. 기존 Antdroid 플래너 좌표에서 이 방향은 `-1.0`이므로
 `WALK`는 `CAMERA_FORWARD_DIRECTION=-1.0`, `BACKWARD`는 반대인 `1.0`을 사용한다.
 다리 이름과 Arduino 채널 순서는 기존 배선 호환성을 위해 변경하지 않는다.
+
+이동 `APPLIED`는 보행 한 주기가 끝날 때까지 기다리지 않는다. STOP은 제자리 착지와
+Tripod A→B 중립 복귀를 마친 뒤 마지막 frame ACK까지 확인해야 `APPLIED`를 보낸다.
+이미 중립이어도 frame 한 개를 전송한다. 결과는 빠른 STOP에서도 `RECEIVED`가 먼저다.
+브로커가 재연결 시 전달하는 retained 명령은 시각이 최근이어도 `RETAINED_COMMAND`로
+거부하며 heartbeat를 갱신하지 않는다. `MOVE_VECTOR` 3자리 직렬화는 원래 유효한
+벡터가 반올림 때문에 크기 `0.05~1.0`을 벗어나지 않게 보정한다.
 
 ### 보행 모드·속도·벡터 이동
 
@@ -48,13 +64,18 @@ SAFE의 2.88초보다 2배 빠르지만, 반드시 받침대 위 시험 후 적�
 Pi의 프레임 전송기와 Arduino `main.ino`는 모두 관절당 240°/s 상한을 계속
 적용한다.
 
+모든 지지발에 동일한 평행이동 또는 몸체 중심 원호 회전을 적용한다. 초기 자세에서
+지지발 하나가 보폭 경계에 닿으면 해당 지지 그룹 전체의 이동량을 줄인다.
+STOP은 보행 모드와 관계없이 최대 55프레임(기본 hold 합 4.40초)을 사용한다.
+여기에는 ACK/직렬 전송/스케줄링 시간이 추가되며 실제 정지 시간의 보장값은 아니다.
+
 MQTT `gait` 필드의 `MOVE_VECTOR:x,y`로 임의 방향을 지정한다. 좌표는
-`-X=카메라 전방`, `+Y=왼쪽`이며 크기 `0.05~1.0`만 받는다. 예:
+`-X=카메라 전방`, `-Y=카메라 왼쪽`, `+Y=카메라 오른쪽`이며 크기 `0.05~1.0`만 받는다. 예:
 
 ```text
-MOVE_VECTOR:0.000,1.000     # 왼쪽 평행이동
-MOVE_VECTOR:0.000,-1.000    # 오른쪽 평행이동
-MOVE_VECTOR:-0.707,0.707    # 카메라 전방+왼쪽 대각선
+MOVE_VECTOR:0.000,-1.000    # 카메라 왼쪽 평행이동
+MOVE_VECTOR:0.000,1.000     # 카메라 오른쪽 평행이동
+MOVE_VECTOR:-0.707,-0.707   # 카메라 전방+왼쪽 대각선
 ```
 
 직접 직렬 시험은 다음과 같다.
@@ -97,6 +118,9 @@ serial read/watchdog이 끊기면 Arduino의 timeout status와 EEPROM write가 �
 Pi는 비STOP 명령을 적용하기 전에 같은 파일에 motion guard를 원자적 replace와 `fsync`로
 write-ahead하고 다시 읽어 검증한다. 저장할 수 없으면 `RECEIVED`도 발행하지 않고 이동을
 거부한다. 정상 실행 중 이 guard는 Arduino가 물리 STOP frame을 적용한 뒤에만 제거된다.
+이동 guard 저장부터 명령 적용까지와 STOP의 guard 제거는 같은 잠금으로 직렬화하고,
+제거 직전에 현재 요청·적용 상태가 모두 STOP인지 다시 검사한다. 따라서 이전 STOP의
+늦은 callback이 새 이동의 guard를 지우지 않는다.
 MQTT disconnect, gait ACK timeout 또는 현재 serial/control transport 장애가 요청·적용 상태를
 불확실하게 만들면 guard를 hard lockout 원인으로 승격한다. 다음 프로세스는 serial port를 열지
 않으므로 `RECEIVED` 직후 disconnect가 STOP 뒤 WALK로 역전되는 경로도 차단된다.
@@ -120,9 +144,36 @@ Arduino는 MPU6050을 100 Hz로 읽어 Roll/Pitch를 추정하고, 25 Hz의 최�
 `gait.py`가 기존 IK를 호출하기 직전에만 몸체 역회전 보정을 적용한다. `IK.py`의 링크 길이,
 부호와 관절 계산은 변경하지 않는다.
 
+새 IMU sample 또는 failure/bus-fault 상태가 바뀔 때만 행을 받는다. failure 상태가 먼저
+바뀌어 동일 sequence의 `valid:false` 진단이 한 번 도착하면, Pi는 필수 필드와 기존
+seq/millis 일치를 검증한 뒤 protocol 생존 신호로만 인정하고 자세 snapshot은 덮어쓰지
+않는다. `busFault:true`는 sequence보다 먼저 처리하며 `busFaultSource`를 lockout 사유에
+포함한다.
+
+`ARES_ENABLE_IMU` 기본값은 `true`이다. `false`면 Pi가 `HELLO:IMU_OFF`를
+보내고 Arduino의 정확한 `ACK:HELLO:IMU_OFF`를 받아야만 연결을 완료한다.
+기존 firmware의 `ACK:HELLO`로 downgrade하거나 기존 `HELLO`로 재시도하지
+않는다. IMU를 끄려면 두 설정을 함께 적용한다.
+
+IMU 사용 handshake 중 Mega가 `NACK:HELLO:IMU_WARMING_UP`을 반환하면 Pi는
+전체 handshake 제한시간 안에서 같은 `HELLO`만 재시도한다. 이는 출력 OFF 상태의
+초기 센서 안정화 전용이며 `I2C_TIMEOUT`, `SERVO_HW` 등 다른 NACK은 즉시 실패한다.
+이미 성공한 동일 모드 HELLO는 ACK만 다시 받고 동작 watchdog을 연장하지 않는다.
+
+```text
+ARES_ENABLE_IMU=false
+ARES_POSTURE_ENABLED=false
+```
+
+`ARES_ENABLE_IMU=false`와 `ARES_POSTURE_ENABLED=true`를 같이 설정하면 자세
+보정에 필요한 입력을 확인할 수 없으므로 시리얼 포트를 열기 전에 시작을
+거부한다. boolean 설정은 `true/false`, `1/0`, `yes/no`, `on/off`만
+허용하며 다른 값은 시작 오류로 처리한다.
+
 자세 보정은 기본적으로 켜져 있다. 단, 유효하고 0.2초 이내의 MPU 샘플에만
 개입하며 stale/invalid에서는 0도로 복귀한다. 축이 아직 확인되지 않은 실물은
-`ARES_POSTURE_ENABLED=false`로 받침대 시험을 먼저 수행한다. 실제 MPU 축과 장착 방향을
+IMU 센서 데이터는 유지하되 보정만 빼려면 `ARES_POSTURE_ENABLED=false`로
+받침대 시험을 먼저 수행한다. 실제 MPU 축과 장착 방향을
 확인한 뒤 운영 설정을 true로 유지한다.
 Roll/Pitch 방향이 반대라면 각 `*_SIGN`을 `-1`로 바꾼다. 보정은 코드에서 최대
 `3 deg`, 변화율 `8 deg/s`로 제한되며 0.2초 이상 새 샘플이 없거나 invalid이면 이전

@@ -61,6 +61,20 @@ class AttitudeStateTest(unittest.TestCase):
         self.assertFalse(snapshot.valid)
         self.assertFalse(snapshot.is_fresh(1.0))
 
+    def test_well_formed_invalid_duplicate_is_diagnostic_only(self):
+        state = AttitudeState()
+        current = {
+            "seq": 7, "millis": 90, "roll": 1.5, "pitch": -2.5,
+            "valid": True,
+        }
+        self.assertTrue(state.update(current, received_at=1.0))
+        diagnostic = {**current, "valid": False}
+        self.assertTrue(state.accepts_invalid_duplicate(diagnostic))
+        self.assertFalse(state.accepts_invalid_duplicate({**diagnostic, "seq": 6}))
+        self.assertFalse(state.accepts_invalid_duplicate({**diagnostic, "millis": 91}))
+        self.assertFalse(state.accepts_invalid_duplicate({**diagnostic, "roll": "bad"}))
+        self.assertEqual(7, state.snapshot(now=1.1).sequence)
+
 
 class PostureCompensatorTest(unittest.TestCase):
     def test_posture_compensation_is_enabled_by_default(self):

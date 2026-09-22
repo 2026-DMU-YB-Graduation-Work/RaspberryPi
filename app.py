@@ -109,7 +109,7 @@ MQTT_TOPIC_COMMANDS = f"hexapod/{ROBOT_ID}/command"
 MQTT_TOPIC_STATUS = f"hexapod/{ROBOT_ID}/status"
 MQTT_TOPIC_ALERT = f"hexapod/{ROBOT_ID}/alert"
 MQTT_TOPIC_COMMAND_RESULTS = f"hexapod/{ROBOT_ID}/command-result"
-mqtt_client = mqtt.Client()
+mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
 mqtt_client.max_queued_messages_set(MQTT_MAX_QUEUED_MESSAGES)
 if MQTT_USERNAME:
     mqtt_client.username_pw_set(MQTT_USERNAME, MQTT_PASSWORD)
@@ -520,9 +520,9 @@ class RobotMotionController:
             vector = parse_vector_command(self.command)
             if vector is not None:
                 planner_x, planner_y = vector
-                # Planner -X is camera-forward; +Y is camera-left.
+                # Camera faces planner -X, so its left is -Y (+Z is up).
                 forward = -planner_x
-                left = planner_y
+                left = -planner_y
                 scale = math.hypot(forward, left)
                 radians = math.radians(self.heading)
                 distance = self.nominal_speed_mps * scale * elapsed
@@ -698,6 +698,21 @@ class RobotMotionController:
         with self.condition:
             return not (self.command == "STOP" and self.applied_command == "STOP")
 
+    def _mark_command_applied(self, command, version):
+        """Report the current command after hardware application is confirmed."""
+        with self.condition:
+            if self.command_version != version:
+                return
+            self.applied_command = command
+            completed_contexts = list(self.command_contexts) \
+                if self.command_context_version == version else []
+            self.command_contexts = []
+        if self.result_callback is not None:
+            for context in completed_contexts:
+                self.result_callback(context, "APPLIED")
+        if command == "STOP" and self.stop_applied_callback is not None:
+            self.stop_applied_callback()
+
     def _run(self, generation):
         last_stopped = False
         while self.running and generation == self.worker_generation:
@@ -716,6 +731,13 @@ class RobotMotionController:
 
             try:
                 cancelled = lambda: self._command_changed(version)
+                # A movement is applied at its first acknowledged gait frame,
+                # after any neutral transition. STOP still requires the entire
+                # landing/alignment sequence to finish before it is confirmed.
+                self.gait.motion_applied_callback = (
+                    lambda action=command, epoch=version:
+                    self._mark_command_applied(action, epoch)
+                ) if command != "STOP" else None
                 completed = False
                 if command == "STOP":
                     completed = (
@@ -749,18 +771,7 @@ class RobotMotionController:
                             vector[0], vector[1], stop_requested=cancelled)
                         last_stopped = False
                 if completed:
-                    with self.condition:
-                        if self.command_version != version:
-                            continue
-                        self.applied_command = command
-                        completed_contexts = list(self.command_contexts) \
-                            if self.command_context_version == version else []
-                        self.command_contexts = []
-                    if self.result_callback is not None:
-                        for context in completed_contexts:
-                            self.result_callback(context, "APPLIED")
-                    if command == "STOP" and self.stop_applied_callback is not None:
-                        self.stop_applied_callback()
+                    self._mark_command_applied(command, version)
             except Exception as exc:
                 print(f"[Robot] 명령 실행 실패: {exc}")
                 with self.connection_lock:
@@ -797,8 +808,8 @@ def normalize_command(command):
         "A": "TURN_LEFT",
         "RIGHT": "TURN_RIGHT",
         "D": "TURN_RIGHT",
-        "STRAFE_LEFT": canonical_vector_command(0.0, 1.0),
-        "STRAFE_RIGHT": canonical_vector_command(0.0, -1.0),
+        "STRAFE_LEFT": canonical_vector_command(0.0, -1.0),
+        "STRAFE_RIGHT": canonical_vector_command(0.0, 1.0),
         "IDLE": "STOP",
         "EMERGENCY_STOP": "STOP",
     }
@@ -951,9 +962,11 @@ class ArduinoSensorReceiver:
                 print(f"[IMU] busFault 형식 오류, 폐기: {payload!r}")
                 return False
             if bus_fault:
-                self._notify_i2c_fault()
+                self._notify_i2c_fault(data.get("busFaultSource"))
                 return False
             accepted = attitude_state.update(data)
+            if not accepted and attitude_state.accepts_invalid_duplicate(data):
+                return True
             if not accepted:
                 print(f"[IMU] 자세 payload 형식/순서 오류, 폐기: {payload!r}")
             return accepted
@@ -983,7 +996,7 @@ class ArduinoSensorReceiver:
                 print(f"[Sensor] posture.busFault 형식 오류, 폐기: {payload!r}")
                 return False
             if bus_fault:
-                self._notify_i2c_fault()
+                self._notify_i2c_fault(posture.get("busFaultSource"))
                 return False
 
         try:
@@ -994,13 +1007,15 @@ class ArduinoSensorReceiver:
         publish_sensor_data(sensor_data)
         return True
 
-    def _notify_i2c_fault(self):
+    def _notify_i2c_fault(self, source=None):
         # Stop accepting this generation immediately.  The manager closes the
         # serial link and reconnects, but the Arduino's latch deliberately
         # refuses HELLO until the shared I2C hardware has been rebooted.
         self.running = False
         if self.fault_callback is not None:
-            self.fault_callback("Arduino I2C timeout latch 감지")
+            known_sources = {"PCA_0X40", "PCA_0X41", "PCA_BOTH", "OTHER"}
+            suffix = f": {source}" if source in known_sources else ""
+            self.fault_callback(f"Arduino I2C timeout latch 감지{suffix}")
 
 
 def extract_first_json_object(text):
@@ -1149,6 +1164,14 @@ class HardwareSupervisor:
                 print(f"[Robot] motion guard 해제 실패: {exc}")
                 return False
 
+    def clear_motion_guard_if_stopped(self):
+        """Do not let an old STOP completion erase a newer motion admission."""
+        with mqtt_transition_lock:
+            if not self.motion_controller.is_hardware_ready() \
+                    or self.motion_controller.is_motion_state_unconfirmed():
+                return False
+            return self.clear_motion_guard()
+
     def _latch_hardware_lockout(self, reason):
         with self._lockout_lock:
             if self._hardware_lockout_reason is None:
@@ -1164,6 +1187,12 @@ class HardwareSupervisor:
         self.running = True
         threading.Thread(target=self._run, daemon=True).start()
         print("[Robot] Arduino 연결 감시 worker 시작")
+        lockout_reason = self.hardware_lockout_reason
+        if lockout_reason is not None:
+            print(
+                "[Robot] 영속 하드웨어 lockout으로 시리얼 연결 차단: "
+                f"{lockout_reason}"
+            )
 
     def report_failure(self, reason, source_serial=None):
         if source_serial is not None and source_serial is not self.motion_controller.serial:
@@ -1210,7 +1239,10 @@ class HardwareSupervisor:
                             start_error = self._latch_hardware_lockout(start_error)
                             publish_robot_status("ERROR", start_error)
                         else:
-                            publish_robot_status("ERROR", "Arduino 연결 실패")
+                            # Setup failures such as missing calibration need an
+                            # actionable reason in the dashboard, not a generic
+                            # connection error. They never imply hardware readiness.
+                            publish_robot_status("ERROR", str(start_error or "Arduino 연결 실패")[:200])
             except Exception as exc:
                 reason = f"Arduino 연결 감시 오류: {exc}"
                 self.motion_controller.disconnect_hardware(reason)
@@ -1223,7 +1255,7 @@ class HardwareSupervisor:
 hardware_supervisor = HardwareSupervisor(
     robot_motion, frame_ack_tracker, HARDWARE_LOCKOUT_FILE
 )
-robot_motion.set_stop_applied_callback(hardware_supervisor.clear_motion_guard)
+robot_motion.set_stop_applied_callback(hardware_supervisor.clear_motion_guard_if_stopped)
 
 
 COMPENSATION_STATES = frozenset(
@@ -1454,7 +1486,7 @@ def _submit_command_result_payload(payload, status, reservation=None):
 robot_motion.set_result_callback(publish_command_result)
 
 
-def on_connect(client, userdata, flags, rc):
+def on_connect(client, userdata, flags, rc, properties=None):
     global mqtt_subscription_mid, mqtt_connection_generation
     with mqtt_transition_lock:
         if hardware_supervisor.motion_controller.is_motion_state_unconfirmed():
@@ -1524,8 +1556,10 @@ def on_subscribe(client, userdata, mid, granted_qos, *extra):
         publish_robot_status("ERROR", "Arduino 연결 대기 중")
 
 
-def on_disconnect(client, userdata, rc):
+def on_disconnect(client, userdata, disconnect_flags, rc=None, properties=None):
     global mqtt_subscription_mid, mqtt_connection_generation
+    if rc is None:  # Backward-compatible direct calls in operational tooling.
+        rc = disconnect_flags
     with mqtt_transition_lock:
         mqtt_connected.clear()
         mqtt_publish_confirmed.clear()
@@ -1536,6 +1570,11 @@ def on_disconnect(client, userdata, rc):
         terminal_result_reservations.clear()
         robot_motion.set_command("STOP")
     print(f"[MQTT] 브로커 연결 끊김: rc={rc}")
+
+
+def on_mqtt_log(client, userdata, level, message):
+    if level in (mqtt.MQTT_LOG_ERR, mqtt.MQTT_LOG_WARNING):
+        print(f"[MQTT] Paho transport 오류: {message}", flush=True)
 
 
 def on_message(client, userdata, msg):
@@ -1567,6 +1606,14 @@ def on_message(client, userdata, msg):
             return
         if rejection_context is not None:
             rejection_context["gait"] = normalized_command
+        # A retained delivery is a broker snapshot from an earlier publisher,
+        # never a live operator heartbeat, even when its timestamp is recent.
+        if getattr(msg, "retain", False):
+            publish_command_result(
+                rejection_context, "FAILED", "RETAINED_COMMAND", cache=False
+            )
+            print("[MQTT] retained 제어 명령 거부")
+            return
         cached = command_result_cache.get(command_id) if command_id else None
         if cached is not None:
             cached_context = {
@@ -1613,32 +1660,31 @@ def on_message(client, userdata, msg):
                 if not mqtt_connected.is_set():
                     robot_motion.set_command("STOP")
                     return
-            terminal_reservation = command_puback_tracker.reserve()
-            if terminal_reservation is None:
-                robot_motion.set_command("STOP")
-                print("[MQTT] command-result 용량 부족: 이동 명령 fail-closed 거부")
-                return
-            terminal_result_reservations.put(context, terminal_reservation)
-            if not hardware_supervisor.arm_motion_guard(context):
-                terminal_result_reservations.cancel(
-                    context, command_puback_tracker
-                )
-                robot_motion.set_command("STOP")
-                print("[MQTT] host motion guard 영속화 실패: 이동 명령 거부")
-                return
-            if not publish_command_result(context, "RECEIVED", None):
-                terminal_result_reservations.cancel(
-                    context, command_puback_tracker
-                )
-                robot_motion.set_command("STOP")
-                # set_command(STOP) is asynchronous while a gait is active.
-                # Keep the durable guard until the STOP frame callback proves
-                # the physical state, unless STOP was already applied.
-                if not robot_motion.is_motion_state_unconfirmed():
-                    hardware_supervisor.clear_motion_guard()
-                print("[MQTT] RECEIVED 제출 실패: 이동 명령 fail-closed 거부")
-                return
-            with mqtt_transition_lock:
+                terminal_reservation = command_puback_tracker.reserve()
+                if terminal_reservation is None:
+                    robot_motion.set_command("STOP")
+                    print("[MQTT] command-result 용량 부족: 이동 명령 fail-closed 거부")
+                    return
+                terminal_result_reservations.put(context, terminal_reservation)
+                if not hardware_supervisor.arm_motion_guard(context):
+                    terminal_result_reservations.cancel(
+                        context, command_puback_tracker
+                    )
+                    robot_motion.set_command("STOP")
+                    print("[MQTT] host motion guard 영속화 실패: 이동 명령 거부")
+                    return
+                if not publish_command_result(context, "RECEIVED", None):
+                    terminal_result_reservations.cancel(
+                        context, command_puback_tracker
+                    )
+                    robot_motion.set_command("STOP")
+                    # set_command(STOP) is asynchronous while a gait is active.
+                    # Keep the durable guard until the STOP frame callback proves
+                    # the physical state, unless STOP was already applied.
+                    if not robot_motion.is_motion_state_unconfirmed():
+                        hardware_supervisor.clear_motion_guard_if_stopped()
+                    print("[MQTT] RECEIVED 제출 실패: 이동 명령 fail-closed 거부")
+                    return
                 if not mqtt_connected.is_set() \
                         or mqtt_connection_generation != admitted_generation:
                     publish_command_result(
@@ -1656,16 +1702,22 @@ def on_message(client, userdata, msg):
 
         # STOP remains physical-priority even when result reporting is under
         # pressure; the backend independently remains inhibited on timeout.
+        # Register the ordering barrier before waking the gait worker: an
+        # already-near-neutral STOP can finish before set_command returns.
+        command_result_publish_gate.begin_received(context)
         with mqtt_transition_lock:
             last_command_issued_at = issued_at
             accepted = robot_motion.set_command(normalized_command, context)
+        if not accepted:
+            # Rejection has no RECEIVED stage; allow its standalone FAILED.
+            command_result_publish_gate.finish_received(context, True)
         publish_command_result(
             context,
             "RECEIVED" if accepted else "FAILED",
             None if accepted else "ARDUINO_NOT_READY",
         )
         if accepted and robot_motion.is_command_applied(normalized_command):
-            hardware_supervisor.clear_motion_guard()
+            hardware_supervisor.clear_motion_guard_if_stopped()
             publish_command_result(context, "APPLIED")
 
 mqtt_client.will_set(
@@ -1679,6 +1731,7 @@ mqtt_client.on_connect = on_connect
 mqtt_client.on_subscribe = on_subscribe
 mqtt_client.on_disconnect = on_disconnect
 mqtt_client.on_message = on_message
+mqtt_client.on_log = on_mqtt_log
 
 
 def start_mqtt_client():

@@ -8,7 +8,7 @@ Tripod Gait 구조
 나머지 3개가 공중에서 이동(Swing)한다.
 
   Group A (홀수 틱): LF(0), RM(4), LR(2) → Swing
-  Group B (홀수 틱): RF(3), LM(1), RR(5) → Swing
+  Group B (짝수 틱): RF(3), LM(1), RR(5) → Swing
 
   ┌─────┬──────────┬──────────┐
   │ 위상 │  Group A  │  Group B  │
@@ -76,6 +76,32 @@ else:
 SERIAL_BAUD  = 115200
 SERIAL_TIMEOUT = 1.0
 SERIAL_WRITE_TIMEOUT = 0.25
+HANDSHAKE_MAX_LINE_BYTES = 128
+
+
+def _strict_env_bool(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    normalized = value.strip().lower()
+    if normalized in ("1", "true", "yes", "on"):
+        return True
+    if normalized in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{name} must be true or false")
+
+
+def validate_imu_posture_configuration(
+        imu_enabled: bool, posture_enabled: bool) -> None:
+    if posture_enabled and not imu_enabled:
+        raise ValueError(
+            "ARES_POSTURE_ENABLED=true requires ARES_ENABLE_IMU=true"
+        )
+
+
+ENABLE_IMU = _strict_env_bool("ARES_ENABLE_IMU", True)
+POSTURE_ENABLED = _strict_env_bool("ARES_POSTURE_ENABLED", True)
+validate_imu_posture_configuration(ENABLE_IMU, POSTURE_ENABLED)
 
 # ─── 보행 파라미터 ────────────────────────────────────────────────────────────
 STEP_LENGTH  = 40.0    # Antdroid 기본 step=20의 rear↔front 전체 거리 (mm)
@@ -233,7 +259,17 @@ def validate_motion_vector(x: float, y: float) -> tuple[float, float]:
 
 def canonical_vector_command(x: float, y: float) -> str:
     x, y = validate_motion_vector(x, y)
-    return f"MOVE_VECTOR:{x:.3f},{y:.3f}"
+    # Keep the three-decimal wire vector inside the same bounds as its source.
+    # Independent rounding can otherwise cross either circular boundary.
+    milli = [int(math.copysign(math.floor(abs(value) * 1000 + 0.5), value))
+             for value in (x, y)]
+    squared = sum(value * value for value in milli)
+    while squared < 2500 or squared > 1_000_000:
+        axis = 0 if abs(milli[0]) >= abs(milli[1]) else 1
+        direction = 1 if milli[axis] >= 0 else -1
+        milli[axis] += direction if squared < 2500 else -direction
+        squared = sum(value * value for value in milli)
+    return f"MOVE_VECTOR:{milli[0] / 1000:.3f},{milli[1] / 1000:.3f}"
 
 
 def parse_vector_command(command: str) -> tuple[float, float] | None:
@@ -281,7 +317,8 @@ def find_serial_port() -> str:
     return candidates[0]
 
 
-def connect_serial() -> serial.Serial:
+def connect_serial(enable_imu: bool = ENABLE_IMU) -> serial.Serial:
+    validate_imu_posture_configuration(enable_imu, POSTURE_ENABLED)
     if serial is None:
         raise RuntimeError("pyserial이 설치되어 있지 않습니다. `pip install pyserial` 후 다시 실행하세요.")
 
@@ -306,7 +343,7 @@ def connect_serial() -> serial.Serial:
         ) from exc
     try:
         time.sleep(2.0)   # 포트를 열 때 발생하는 Arduino 리셋 대기
-        perform_handshake(ser)
+        perform_handshake(ser, enable_imu=enable_imu)
         print("[Serial] 연결 완료, 센서 스트림 대기")
         return ser
     except Exception:
@@ -314,15 +351,22 @@ def connect_serial() -> serial.Serial:
         raise
 
 
-def perform_handshake(ser: serial.Serial, timeout: float = 5.0) -> None:
+def perform_handshake(
+        ser: serial.Serial, timeout: float = 5.0,
+        enable_imu: bool = ENABLE_IMU) -> None:
     """Arduino/main/main.ino의 HELLO 핸드셰이크를 완료한다."""
     # NTP 보정처럼 시스템 벽시계가 바뀌어도 타임아웃은 일정해야 한다.
     deadline = time.monotonic() + timeout
+    request = b"HELLO\n" if enable_imu else b"HELLO:IMU_OFF\n"
+    expected_ack = "ACK:HELLO" if enable_imu else "ACK:HELLO:IMU_OFF"
+    partial_line = bytearray()
+    discard_until_newline = False
+    imu_warmup_reported = False
     if hasattr(ser, "reset_input_buffer"):
         ser.reset_input_buffer()
 
     while time.monotonic() < deadline:
-        ser.write(b"HELLO\n")
+        ser.write(request)
         ser.flush()
 
         read_until = min(deadline, time.monotonic() + 0.5)
@@ -330,12 +374,53 @@ def perform_handshake(ser: serial.Serial, timeout: float = 5.0) -> None:
             raw = ser.readline()
             if not raw:
                 continue
-            line = raw.decode("utf-8", errors="ignore").strip()
-            if line == "ACK:HELLO":
-                return
-            if line.startswith("NACK:HELLO:"):
-                reason = line[len("NACK:HELLO:"):] or "UNKNOWN"
-                raise RuntimeError(f"Arduino HELLO 거부: {reason}")
+
+            complete_lines = []
+            for byte in raw:
+                if byte == ord("\n"):
+                    if discard_until_newline:
+                        discard_until_newline = False
+                        partial_line.clear()
+                        continue
+                    complete_lines.append(
+                        partial_line.decode("utf-8", errors="ignore").strip()
+                    )
+                    partial_line.clear()
+                elif byte == ord("\r"):
+                    continue
+                elif not discard_until_newline:
+                    if len(partial_line) >= HANDSHAKE_MAX_LINE_BYTES:
+                        partial_line.clear()
+                        discard_until_newline = True
+                    else:
+                        partial_line.append(byte)
+
+            for line in complete_lines:
+                if line == expected_ack:
+                    return
+                if line.startswith("ACK:HELLO"):
+                    raise RuntimeError(
+                        "Arduino HELLO 응답 모드 불일치: "
+                        f"expected={expected_ack}, received={line}"
+                    )
+                if line.startswith("NACK:HELLO:"):
+                    reason = line[len("NACK:HELLO:"):] or "UNKNOWN"
+                    if enable_imu and reason == "IMU_WARMING_UP":
+                        if not imu_warmup_reported:
+                            print("[Serial] IMU 초기 안정화 중, PCA 재검증 후 재시도")
+                            imu_warmup_reported = True
+                        continue
+                    if reason == "CALIBRATION_REQUIRED":
+                        raise RuntimeError(
+                            "Arduino HELLO 거부: CALIBRATION_REQUIRED — "
+                            "받침대에서 ARES 보정값을 저장한 뒤 다시 시작하세요."
+                        )
+                    raise RuntimeError(f"Arduino HELLO 거부: {reason}")
+                if not enable_imu and line.startswith("NACK:"):
+                    reason = line[len("NACK:"):] or "UNKNOWN"
+                    raise RuntimeError(
+                        f"Arduino IMU_OFF 핸드셰이크 거부: {reason}"
+                    )
 
     raise RuntimeError("Arduino HELLO 핸드셰이크 실패")
 
@@ -547,6 +632,7 @@ class TripodGait:
                  gait_mode: str = DEFAULT_GAIT_MODE):
         self.ser = ser
         self.ack_waiter = ack_waiter
+        self.motion_applied_callback = None
         self.planner = TripodGaitPlanner(gait_mode=gait_mode)
         self.sequence = 1
         neutral_angles = solve_all([neutral_foot(i) for i in range(6)])
@@ -620,7 +706,7 @@ class TripodGait:
 
     def _run_frames(self, frame_factory, frame_count: int,
                     stop_requested=None) -> bool:
-        for _ in range(frame_count):
+        for frame_index in range(frame_count):
             if stop_requested is not None and stop_requested():
                 self.planner.abort_phase()
                 return False
@@ -628,6 +714,12 @@ class TripodGait:
             if not self._send_frame(angles, stop_requested):
                 self.planner.abort_phase()
                 return False
+            # A movement command starts applying with its first acknowledged
+            # motion frame. Neutral preparation uses _stand_frames instead,
+            # so it cannot incorrectly acknowledge a new walking direction.
+            if frame_index == 0 and self.ack_waiter is not None \
+                    and callable(self.motion_applied_callback):
+                self.motion_applied_callback()
         return True
 
     def step(self, direction: float = CAMERA_FORWARD_DIRECTION,
@@ -639,6 +731,7 @@ class TripodGait:
         action = "WALK" if direction < 0.0 else "BACKWARD"
         if not self._prepare_action(action, stop_requested):
             return False
+        self.active_action = action
         completed = self._run_frames(
             lambda: self.planner.next_frame(direction),
             self.planner.cycle_frame_count,
@@ -654,6 +747,7 @@ class TripodGait:
         action = canonical_vector_command(x, y)
         if not self._prepare_action(action, stop_requested):
             return False
+        self.active_action = action
         completed = self._run_frames(
             lambda: self.planner.next_vector_frame(x, y),
             self.planner.cycle_frame_count,
@@ -670,9 +764,14 @@ class TripodGait:
         return self._stand_frames(stop_requested)
 
     def _stand_frames(self, stop_requested=None) -> bool:
-        for _, angles in self.planner.stand_frames():
+        frames = iter(self.planner.stand_frames())
+        while True:
             if stop_requested is not None and stop_requested():
                 return False
+            try:
+                _, angles = next(frames)
+            except StopIteration:
+                break
             if not self._send_frame(angles, stop_requested):
                 self.planner.abort_phase()
                 return False
@@ -696,6 +795,7 @@ class TripodGait:
         action = "TURN_RIGHT" if clockwise else "TURN_LEFT"
         if not self._prepare_action(action, stop_requested):
             return False
+        self.active_action = action
         completed = self._run_frames(
             lambda: self.planner.next_turn_frame(clockwise),
             self.planner.cycle_frame_count,
@@ -873,20 +973,41 @@ class TripodGaitPlanner:
         ]
         targets = [neutral_foot(index) for index in range(6)]
 
-        stages = ((starts, touchdown), (touchdown, targets))
-        for stage_starts, stage_targets in stages:
+        # First land in place. Dragging all six planted feet independently
+        # toward neutral changes their separation and fights ground friction.
+        # Reposition tripod A then B with the other feet stationary, matching
+        # the mechanical-neutral grouping. STOP duration stays independent of
+        # the preceding gait mode instead of taking six wave swing phases.
+        stages = [(starts, touchdown, ())]
+        current = touchdown
+        for group in (GROUP_A, GROUP_B):
+            following = list(current)
+            for index in group:
+                following[index] = targets[index]
+            stages.append((current, following, group))
+            current = following
+        for stage_starts, stage_targets, swing_group in stages:
+            if all(math.dist(start, end) < 1e-9
+                   for start, end in zip(stage_starts, stage_targets)):
+                continue
             for frame_index in range(STAND_STEPS):
                 t = (frame_index + 1) / STAND_STEPS
                 positions = list(stage_targets) if frame_index == STAND_STEPS - 1 else [
-                    stance_trajectory(stage_starts[index], stage_targets[index], t)
+                    (swing_trajectory if index in swing_group else stance_trajectory)(
+                        stage_starts[index], stage_targets[index], t)
                     for index in range(6)
                 ]
                 self.last_output_pos = list(positions)
                 self.foot_pos = list(positions)
                 yield positions, self._solve_positions(positions)
+        # Even an already-neutral STOP needs one applied-frame ACK, and exact
+        # neutral coordinates avoid carrying floating-point residue forward.
+        self.last_output_pos = list(targets)
+        self.foot_pos = list(targets)
+        yield targets, self._solve_positions(targets)
         self.reset()
 
-    def _next_frame(self, swing_target, stance_target) \
+    def _next_frame(self, swing_target, stance_target, support_rotation=None) \
             -> tuple[list[tuple[float, float, float]],
                      list[tuple[float, float, float] | None]]:
         swing_group, stance_group = self.PHASES[self.phase_index]
@@ -898,9 +1019,13 @@ class TripodGaitPlanner:
                 self.foot_pos[idx], swing_target(idx), t
             )
         for idx in stance_group:
-            foot_positions[idx] = support_trajectory(
-                self.foot_pos[idx], stance_target(idx), t
-            )
+            if support_rotation is None:
+                foot_positions[idx] = support_trajectory(
+                    self.foot_pos[idx], stance_target(idx), t
+                )
+            else:
+                foot_positions[idx] = self._rotate_position(
+                    idx, self.foot_pos[idx], support_rotation * smooth_progress(t))
 
         angles = self._solve_positions(foot_positions)
         self.last_output_pos = list(foot_positions)
@@ -915,26 +1040,35 @@ class TripodGaitPlanner:
 
     def _vector_support_target(self, leg_idx: int, x: float, y: float) \
             -> tuple[float, float, float]:
-        """Advance a support foot one share of a full stride, clamped at rear."""
-        neutral = neutral_foot(leg_idx)
+        """Apply the same rear-limited displacement to every planted foot."""
         magnitude = math.hypot(x, y)
         unit_x, unit_y = x / magnitude, y / magnitude
         current = self.foot_pos[leg_idx]
-        current_projection = (
-            (current[0] - neutral[0]) * unit_x
-            + (current[1] - neutral[1]) * unit_y
-        )
         support_phases = max(1, len(self.PHASES) - 1)
         rear_limit = -STEP_LENGTH * magnitude * 0.5
-        next_projection = max(
-            rear_limit,
-            current_projection - STEP_LENGTH * magnitude / support_phases,
+        stance_group = self.PHASES[self.phase_index][1]
+        remaining = min(
+            (self.foot_pos[index][0] - neutral_foot(index)[0]) * unit_x
+            + (self.foot_pos[index][1] - neutral_foot(index)[1]) * unit_y
+            - rear_limit
+            for index in stance_group
         )
+        displacement = max(0.0, min(
+            STEP_LENGTH * magnitude / support_phases, remaining))
         return (
-            neutral[0] + unit_x * next_projection,
-            neutral[1] + unit_y * next_projection,
-            neutral[2],
+            current[0] - unit_x * displacement,
+            current[1] - unit_y * displacement,
+            current[2],
         )
+
+    @staticmethod
+    def _rotate_position(leg_idx, position, angle_deg):
+        _, _, body_x, body_y, _ = LEG_CONFIG[leg_idx]
+        x, y = position[0] + body_x, position[1] + body_y
+        angle = math.radians(angle_deg)
+        return (math.cos(angle) * x - math.sin(angle) * y - body_x,
+                math.sin(angle) * x + math.cos(angle) * y - body_y,
+                position[2])
 
     def next_vector_frame(self, x: float, y: float) \
             -> tuple[list[tuple[float, float, float]],
@@ -963,9 +1097,23 @@ class TripodGaitPlanner:
         # X=앞, Y=왼쪽 좌표계이므로 시계 방향은 음의 회전이다.
         direction = -1.0 if clockwise else 1.0
         half_angle = direction * TURN_ANGLE_DEG * 0.5
+        remaining = []
+        for idx in self.PHASES[self.phase_index][1]:
+            _, _, body_x, body_y, _ = LEG_CONFIG[idx]
+            neutral = neutral_foot(idx)
+            current = self.foot_pos[idx]
+            current_angle = math.degrees(math.atan2(
+                current[1] + body_y, current[0] + body_x))
+            neutral_angle = math.degrees(math.atan2(
+                neutral[1] + body_y, neutral[0] + body_x))
+            remaining.append(direction * normalize_degrees(
+                current_angle - neutral_angle) + TURN_ANGLE_DEG * 0.5)
+        rotation = -direction * max(0.0, min(
+            TURN_ANGLE_DEG / max(1, len(self.PHASES) - 1), min(remaining)))
         return self._next_frame(
             lambda idx: rotated_foot_target(idx, half_angle),
-            lambda idx: rotated_foot_target(idx, -half_angle),
+            None,
+            support_rotation=rotation,
         )
 
 
@@ -1011,9 +1159,9 @@ def run_action(gait: TripodGait, action: str,
     elif action == "backward":
         gait.step(direction=CAMERA_BACKWARD_DIRECTION)
     elif action == "strafe-left":
-        gait.move_vector(0.0, 1.0)
-    elif action == "strafe-right":
         gait.move_vector(0.0, -1.0)
+    elif action == "strafe-right":
+        gait.move_vector(0.0, 1.0)
     elif action == "vector":
         if vector_x is None or vector_y is None:
             raise ValueError("vector 동작은 --vector-x와 --vector-y가 필요합니다.")

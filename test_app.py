@@ -4,6 +4,7 @@ import os
 import sys
 import time
 import tempfile
+import threading
 import types
 import unittest
 from pathlib import Path
@@ -28,7 +29,7 @@ class FailingPublishInfo(FakePublishInfo):
 
 
 class FakeMqttClient:
-    def __init__(self):
+    def __init__(self, *_args, **_kwargs):
         self.subscribe_result = (0, 1)
         self.max_queued_messages = None
 
@@ -72,6 +73,9 @@ def load_runtime_module():
     mqtt.Client = FakeMqttClient
     mqtt.MQTT_ERR_SUCCESS = 0
     mqtt.MQTT_ERR_QUEUE_SIZE = 15
+    mqtt.MQTT_LOG_ERR = 8
+    mqtt.MQTT_LOG_WARNING = 4
+    mqtt.CallbackAPIVersion = types.SimpleNamespace(VERSION2=2)
     paho = types.ModuleType("paho")
     paho_mqtt = types.ModuleType("paho.mqtt")
     paho_mqtt.client = mqtt
@@ -102,6 +106,7 @@ class AppCommandProtocolTest(unittest.TestCase):
         RUNTIME.robot_motion = self.motion
         RUNTIME.last_command_issued_at = 0
         RUNTIME.mqtt_connected.set()
+        RUNTIME.command_result_publish_gate.clear()
 
     def tearDown(self):
         # This suite replaces module globals because on_message resolves them at
@@ -111,14 +116,109 @@ class AppCommandProtocolTest(unittest.TestCase):
         RUNTIME.robot_motion = ORIGINAL_ROBOT_MOTION
         RUNTIME.command_puback_tracker.fail_pending("TEST_RESET")
         RUNTIME.terminal_result_reservations.clear()
+        RUNTIME.command_result_publish_gate.clear()
         RUNTIME.hardware_supervisor.clear_motion_guard()
 
-    def send(self, payload):
+    def send(self, payload, retain=False):
         message = types.SimpleNamespace(
             topic=RUNTIME.MQTT_TOPIC_COMMANDS,
             payload=json.dumps(payload).encode("utf-8"),
+            retain=retain,
         )
         RUNTIME.on_message(None, None, message)
+
+    def test_recent_retained_movement_never_starts_or_renews_heartbeat(self):
+        now = int(time.time() * 1000)
+        self.send({"commandId": "retained-walk", "issuedAt": now, "gait": "WALK"},
+                  retain=True)
+
+        self.motion.set_command.assert_not_called()
+        self.assertEqual(0, RUNTIME.last_command_issued_at)
+        self.assertEqual("RETAINED_COMMAND", self.results.call_args.args[2])
+        self.assertFalse(self.results.call_args.kwargs["cache"])
+
+    def test_fast_stop_completion_is_published_after_received(self):
+        now = int(time.time() * 1000)
+        published = []
+
+        def complete_stop(_command, context):
+            ORIGINAL_PUBLISH_COMMAND_RESULT(context, "APPLIED")
+            return True
+
+        self.motion.set_command.side_effect = complete_stop
+        with patch.object(RUNTIME, "publish_command_result", ORIGINAL_PUBLISH_COMMAND_RESULT), \
+                patch.object(RUNTIME, "_submit_command_result_payload",
+                             side_effect=lambda payload, *_args:
+                             published.append(payload["status"]) or True):
+            self.send({"commandId": "fast-stop", "issuedAt": now, "gait": "STOP"})
+
+        self.assertEqual(["RECEIVED", "APPLIED"], published)
+
+    def test_unavailable_stop_still_publishes_standalone_failure(self):
+        now = int(time.time() * 1000)
+        published = []
+        self.motion.set_command.return_value = False
+        with patch.object(RUNTIME, "publish_command_result", ORIGINAL_PUBLISH_COMMAND_RESULT), \
+                patch.object(RUNTIME, "_submit_command_result_payload",
+                             side_effect=lambda payload, *_args:
+                             published.append(payload) or True):
+            self.send({"commandId": "unavailable-stop", "issuedAt": now, "gait": "STOP"})
+
+        self.assertEqual(["FAILED"], [payload["status"] for payload in published])
+        self.assertEqual("ARDUINO_NOT_READY", published[0]["reason"])
+
+    def test_old_stop_completion_cannot_erase_new_walk_guard(self):
+        controller = self.ready_controller()
+        context = {"commandId": "previous-stop", "issuedAt": 1, "gait": "STOP"}
+        controller.command_contexts = [context]
+        controller.command_context_version = controller.command_version
+        controller.gait.stand.side_effect = lambda *_args: self.stop_and_complete(controller)
+        with tempfile.TemporaryDirectory() as directory:
+            guard = Path(directory) / "motion-guard"
+            supervisor = RUNTIME.HardwareSupervisor(controller, Mock(), guard)
+            controller.set_stop_applied_callback(supervisor.clear_motion_guard_if_stopped)
+            controller.set_result_callback(lambda *_args: self.send({
+                "commandId": "next-walk", "issuedAt": int(time.time() * 1000),
+                "gait": "WALK",
+            }))
+            with patch.object(RUNTIME, "robot_motion", controller), \
+                    patch.object(RUNTIME, "hardware_supervisor", supervisor):
+                controller.running = True
+                controller._run(controller.worker_generation)
+            self.assertEqual("WALK", controller.command)
+            self.assertTrue(guard.is_file())
+            self.assertFalse(supervisor.clear_motion_guard_if_stopped())
+
+    def test_stop_guard_clear_cannot_interleave_motion_admission(self):
+        controller = self.ready_controller()
+        controller.applied_command = "STOP"
+        attempts = []
+        started = threading.Event()
+        with tempfile.TemporaryDirectory() as directory:
+            guard = Path(directory) / "motion-guard"
+            supervisor = RUNTIME.HardwareSupervisor(controller, Mock(), guard)
+
+            def clear_guard():
+                started.set()
+                attempts.append(supervisor.clear_motion_guard_if_stopped())
+
+            worker = threading.Thread(target=clear_guard)
+
+            def received(*_args):
+                worker.start()
+                self.assertTrue(started.wait(1.0))
+                return True
+
+            self.results.side_effect = received
+            with patch.object(RUNTIME, "robot_motion", controller), \
+                    patch.object(RUNTIME, "hardware_supervisor", supervisor):
+                self.send({"commandId": "admitting-walk", "issuedAt": int(time.time() * 1000),
+                           "gait": "WALK"})
+                worker.join(1.0)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual([False], attempts)
+            self.assertEqual("WALK", controller.command)
+            self.assertTrue(guard.is_file())
 
     def test_already_stopped_command_reports_received_then_applied(self):
         issued_at = int(time.time() * 1000)
@@ -175,6 +275,49 @@ class AppCommandProtocolTest(unittest.TestCase):
             unittest.mock.call(context_a, "APPLIED"),
             unittest.mock.call(context_b, "APPLIED"),
         ], self.results.call_args_list)
+
+    def test_first_motion_frame_reports_applied_before_cycle_finishes(self):
+        controller = self.ready_controller()
+        controller.set_result_callback(self.results)
+        context = {"commandId": "first-frame", "issuedAt": 1, "gait": "WALK"}
+        controller.set_command("WALK", context)
+
+        def run_cycle(**_kwargs):
+            self.assertFalse(controller.is_command_applied("WALK"))
+            controller.gait.motion_applied_callback()
+            self.assertTrue(controller.is_command_applied("WALK"))
+            self.results.assert_called_once_with(context, "APPLIED")
+            return self.stop_and_complete(controller)
+
+        controller.gait.step.side_effect = run_cycle
+        controller.running = True
+        controller._run(controller.worker_generation)
+        self.results.assert_called_once_with(context, "APPLIED")
+
+    def test_old_motion_frame_callback_cannot_confirm_new_command(self):
+        controller = self.ready_controller()
+        controller.set_command("WALK")
+        previous_version = controller.command_version
+        controller.set_command("TURN_LEFT")
+
+        controller._mark_command_applied("WALK", previous_version)
+
+        self.assertIsNone(controller.applied_command)
+        self.assertEqual("TURN_LEFT", controller.command)
+
+    def test_stop_has_no_first_frame_completion_callback(self):
+        controller = self.ready_controller()
+        controller.applied_command = None
+
+        def stand(_cancelled):
+            self.assertIsNone(controller.gait.motion_applied_callback)
+            self.assertFalse(controller.is_command_applied("STOP"))
+            return self.stop_and_complete(controller)
+
+        controller.gait.stand.side_effect = stand
+        controller.running = True
+        controller._run(controller.worker_generation)
+        self.assertTrue(controller.is_command_applied("STOP"))
 
     def test_supersede_fails_every_pending_context(self):
         controller = self.ready_controller()
@@ -315,8 +458,12 @@ class AppCommandProtocolTest(unittest.TestCase):
 
     def test_strafe_and_arbitrary_vector_commands_use_vector_gait(self):
         self.assertEqual(
-            "MOVE_VECTOR:0.000,1.000",
+            "MOVE_VECTOR:0.000,-1.000",
             RUNTIME.normalize_command("STRAFE_LEFT"),
+        )
+        self.assertEqual(
+            "MOVE_VECTOR:0.000,1.000",
+            RUNTIME.normalize_command("STRAFE_RIGHT"),
         )
         self.assertEqual(
             "MOVE_VECTOR:-0.707,0.707",
@@ -335,6 +482,22 @@ class AppCommandProtocolTest(unittest.TestCase):
 
         controller.gait.move_vector.assert_called_once_with(
             -0.707, 0.707, stop_requested=unittest.mock.ANY)
+
+    def test_strafe_odometry_matches_camera_left_and_right_at_rotated_headings(self):
+        for heading in (0.0, 90.0):
+            for alias, side in (("STRAFE_LEFT", 1), ("STRAFE_RIGHT", -1)):
+                with self.subTest(heading=heading, alias=alias):
+                    controller = self.ready_controller()
+                    controller.command = RUNTIME.normalize_command(alias)
+                    controller.heading = heading
+                    controller.position_updated_at = 100.0
+                    with patch.object(RUNTIME.time, "monotonic", return_value=101.0):
+                        position = controller.position_snapshot()
+                    # World heading zero is camera-forward +X, with +Y left.
+                    expected_x = -side * controller.nominal_speed_mps if heading == 90 else 0.0
+                    expected_y = side * controller.nominal_speed_mps if heading == 0 else 0.0
+                    self.assertAlmostEqual(expected_x, position["posX"], places=3)
+                    self.assertAlmostEqual(expected_y, position["posY"], places=3)
 
     def test_disabled_posture_keeps_existing_indefinite_stop_wait(self):
         controller = self.ready_controller()
@@ -1274,6 +1437,24 @@ class ArduinoReconnectStateTest(unittest.TestCase):
         self.assertIsNone(supervisor.hardware_lockout_reason)
         motion.start.assert_called_once_with()
 
+    def test_missing_calibration_is_reported_to_dashboard_without_marking_online(self):
+        motion = Mock()
+        motion.is_hardware_ready.return_value = False
+        motion.start.return_value = False
+        motion.last_start_error = (
+            "Arduino HELLO 거부: CALIBRATION_REQUIRED — "
+            "받침대에서 ARES 보정값을 저장한 뒤 다시 시작하세요."
+        )
+        supervisor = RUNTIME.HardwareSupervisor(motion, Mock())
+        supervisor.running = True
+        supervisor.wake_event.wait = Mock(
+            side_effect=lambda _timeout: setattr(supervisor, "running", False)
+        )
+        with patch.object(RUNTIME, "publish_robot_status") as publish_status:
+            supervisor._run()
+        publish_status.assert_called_once_with("ERROR", motion.last_start_error)
+        motion.start_worker.assert_not_called()
+
 
 class ArduinoSensorReceiverProtocolTest(unittest.TestCase):
     def setUp(self):
@@ -1335,6 +1516,30 @@ class ArduinoSensorReceiverProtocolTest(unittest.TestCase):
         self.assertFalse(receiver.running)
         self.attitude_update.assert_not_called()
         fault_callback.assert_called_once_with("Arduino I2C timeout latch 감지")
+
+    def test_i2c_fault_reports_verified_pca_source(self):
+        fault_callback = Mock()
+        receiver = RUNTIME.ArduinoSensorReceiver(
+            types.SimpleNamespace(), self.ack_tracker, 4, fault_callback
+        )
+        receiver.running = True
+        self.ack_tracker.feed_line.return_value = False
+        payload = {
+            "seq": 42,
+            "millis": 1000,
+            "roll": 1.25,
+            "pitch": -2.5,
+            "valid": False,
+            "busFault": True,
+            "busFaultSource": "PCA_0X41",
+        }
+
+        accepted = receiver._handle_line("IMU:" + json.dumps(payload))
+
+        self.assertFalse(accepted)
+        fault_callback.assert_called_once_with(
+            "Arduino I2C timeout latch 감지: PCA_0X41"
+        )
 
     def test_i2c_fault_reaches_supervisor_disconnect_and_error_status(self):
         source_serial = types.SimpleNamespace()
@@ -1530,6 +1735,30 @@ class ArduinoSensorReceiverProtocolTest(unittest.TestCase):
         self.attitude_update.assert_called_once_with(payload)
         fault_callback.assert_not_called()
 
+    def test_well_formed_stale_duplicate_is_not_reported_as_protocol_error(self):
+        self.ack_tracker.feed_line.return_value = False
+        self.attitude_update.return_value = False
+        payload = {
+            "seq": 43,
+            "millis": 1010,
+            "roll": 1.25,
+            "pitch": -2.5,
+            "valid": False,
+            "busFault": False,
+        }
+
+        with patch.object(
+                RUNTIME.attitude_state, "accepts_invalid_duplicate",
+                return_value=True) as duplicate, \
+                patch("builtins.print") as output:
+            accepted = self.receiver._handle_line("IMU:" + json.dumps(payload))
+
+        self.assertTrue(accepted)
+        duplicate.assert_called_once_with(payload)
+        self.assertFalse(any(
+            "형식/순서 오류" in str(call) for call in output.call_args_list
+        ))
+
     def test_ack_is_dispatched_before_payload_routing(self):
         self.ack_tracker.feed_line.return_value = True
 
@@ -1673,8 +1902,21 @@ class ArduinoImuFirmwareContractTest(unittest.TestCase):
         self.assertIn("char sensorTx[", self.source)
         self.assertRegex(self.source, r"#define\s+IMU_TX_INTERVAL_US\s+40000UL")
 
-    def test_i2c_timeout_is_latched_until_reboot(self):
-        self.assertIn("if (timedOut) i2cBusTimedOut = true;", self.source)
+    def test_i2c_timeout_latches_only_when_runtime_pca_probe_fails(self):
+        imu_read = self.source[
+            self.source.index("bool readMpuMotion14"):
+            self.source.index("void updateImuEstimate")
+        ]
+        self.assertIn("if (!servoOutputsArmed && !handshakeComplete)", imu_read)
+        self.assertIn("preArmImuTimeout = true;", imu_read)
+        self.assertIn("runtimeImuTimeoutPending = true;", imu_read)
+        recovery = self.source[
+            self.source.index("bool recoverSharedBusAfterRuntimeImuTimeout"):
+            self.source.index("bool preArmPcaControllersReachableReadOnly")
+        ]
+        self.assertIn("probeI2cRegisterReadOnly(0x40, 0x00)", recovery)
+        self.assertIn("probeI2cRegisterReadOnly(0x41, 0x00)", recovery)
+        self.assertIn("i2cBusTimedOut = true;", recovery)
         self.assertNotIn("i2cBusTimedOut = timedOut;", self.source)
         self.assertIn('queueControl("NACK:HELLO:I2C_TIMEOUT")', self.source)
         self.assertIn('reason = "I2C_TIMEOUT"', self.source)
@@ -1688,7 +1930,11 @@ class ArduinoImuFirmwareContractTest(unittest.TestCase):
             prepare,
             r'doc\["valid"\]\s*=\s*!i2cBusTimedOut\s*&&',
         )
-        self.assertIn('doc["busFault"] = i2cBusTimedOut;', prepare)
+        self.assertIn('const bool busFault = i2cBusTimedOut;', prepare)
+        self.assertIn('doc["busFault"] = busFault;', prepare)
+        self.assertIn('doc["busFaultSource"] = i2cFaultSourceName();', prepare)
+        self.assertIn("imu.sequence != imu.lastTxSequence", prepare)
+        self.assertIn("if (!stateChanged) return;", prepare)
 
         sensor = self.source[
             self.source.index("void prepareSensorFrame"):
@@ -1748,7 +1994,7 @@ class ArduinoImuFirmwareContractTest(unittest.TestCase):
             self.source,
             r'const uint32_t elapsed\s*=\s*\(uint32_t\)\(nowUs - imu\.lastAttemptAtUs\)',
         )
-        self.assertIn("now - lastCommandAt > SERIAL_TIMEOUT_MS", self.source)
+        self.assertIn("(uint32_t)(now - lastCommandAt) > SERIAL_TIMEOUT_MS", self.source)
         self.assertIn("nowMs - lastDhtAt < SENSOR_INTERVAL_MS", self.source)
 
     def test_only_an_applied_frame_feeds_motion_watchdog(self):

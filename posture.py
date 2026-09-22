@@ -100,6 +100,27 @@ class AttitudeState:
             )
         return True
 
+    def accepts_invalid_duplicate(self, payload: Mapping) -> bool:
+        """Recognize a well-formed stale diagnostic for the latest sample.
+
+        Arduino may report a changed failure state before it has a new sensor
+        sample. Such a record intentionally retains seq/millis and must keep
+        the protocol watchdog alive without replacing the latest attitude.
+        """
+        if not isinstance(payload, Mapping) or payload.get("valid") is not False:
+            return False
+        sequence = _uint32(payload.get("seq"))
+        sensor_millis = _uint32(payload.get("millis"))
+        roll_deg = _finite_number(payload.get("roll"))
+        pitch_deg = _finite_number(payload.get("pitch"))
+        if (sequence is None or sensor_millis is None or roll_deg is None
+                or pitch_deg is None):
+            return False
+        with self._lock:
+            previous = self._snapshot
+            return (previous.sequence == sequence
+                    and previous.sensor_millis == sensor_millis)
+
     def snapshot(self, now: float | None = None) -> AttitudeSnapshot:
         current_time = time.monotonic() if now is None else _finite_number(now)
         if current_time is None:

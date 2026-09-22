@@ -60,6 +60,40 @@ class ProtocolTest(unittest.TestCase):
         self.assertTrue(should_attempt_person_alert(106, 0, 100, 60, 5))
         self.assertFalse(should_attempt_person_alert(120, 100, 100, 60, 5))
 
+    def test_preserves_dht_age_without_replacing_it_with_receipt_timestamp(self):
+        for key in ("dht11", "environment"):
+            for age in (0, 4000, 5000):
+                source = {key: {"temperature": 40, "humidity": 60, "sampleAgeMs": age}}
+                payload = build_sensor_payload(source, "robot-01", 9000, {})
+                self.assertEqual(9000, payload["timestamp"])
+                self.assertEqual(age, payload[key]["sampleAgeMs"])
+                payload[key]["sampleAgeMs"] = 123
+                self.assertEqual(age, source[key]["sampleAgeMs"])
+
+    def test_invalid_or_expired_dht_age_cannot_be_published_as_fresh_values(self):
+        for age in (-1, 5001, True, 1.5, "0", float("nan")):
+            with self.subTest(age=age):
+                source = {"dht11": {"temperature": 40, "humidity": 60, "sampleAgeMs": age}}
+                payload = build_sensor_payload(source, "robot-01", 9000, {})
+                self.assertEqual({"temperature": None, "humidity": None, "sampleAgeMs": None},
+                                 payload["dht11"])
+                self.assertEqual(40, source["dht11"]["temperature"])
+
+    def test_missing_legacy_dht_age_is_not_invented(self):
+        source = {"dht11": {"temperature": 40, "humidity": 60}}
+        payload = build_sensor_payload(source, "robot-01", 9000, {})
+        self.assertEqual(source["dht11"], payload["dht11"])
+        self.assertNotIn("sampleAgeMs", payload["dht11"])
+
+    def test_age_does_not_make_invalid_dht_pair_valid(self):
+        for temperature in (None, True, float("nan"), float("inf"), 101, "40"):
+            payload = build_sensor_payload({"dht11": {
+                "temperature": temperature, "humidity": 60, "sampleAgeMs": 0,
+            }}, "robot-01", 9000, {})
+            self.assertIsNone(payload["dht11"]["temperature"])
+            self.assertIsNone(payload["dht11"]["humidity"])
+            self.assertIsNone(payload["dht11"]["sampleAgeMs"])
+
 
 if __name__ == "__main__":
     unittest.main()

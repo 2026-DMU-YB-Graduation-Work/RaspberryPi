@@ -9,6 +9,27 @@ def build_sensor_payload(data, robot_id, timestamp_ms, position):
         raise ValueError("position은 객체여야 합니다.")
 
     sensor_data = dict(data)
+    # Keep the physical DHT sample age separate from this frame's Pi receipt
+    # timestamp. Never turn an absent legacy age into a new zero-age sample.
+    for key in ("dht11", "environment"):
+        environment = sensor_data.get(key)
+        if not isinstance(environment, dict):
+            continue
+        environment = dict(environment)
+        sensor_data[key] = environment
+        if "sampleAgeMs" not in environment:
+            continue
+        age = environment["sampleAgeMs"]
+        if age is None:
+            continue  # Legacy/unknown age stays unknown for downstream scoring.
+        valid_age = isinstance(age, int) and not isinstance(age, bool) and 0 <= age <= 5000
+        values = ((environment.get("temperature"), -50, 100),
+                  (environment.get("humidity"), 0, 100))
+        valid_pair = all(isinstance(value, (int, float)) and not isinstance(value, bool)
+                         and minimum <= value <= maximum
+                         for value, minimum, maximum in values)
+        if not valid_age or not valid_pair:
+            environment.update(temperature=None, humidity=None, sampleAgeMs=None)
     sensor_data["robotId"] = robot_id
     sensor_data["timestamp"] = timestamp_ms
     sensor_data["position"] = {

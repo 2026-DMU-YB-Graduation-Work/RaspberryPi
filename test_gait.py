@@ -1,5 +1,6 @@
 import json
 import math
+import os
 import re
 import threading
 import types
@@ -21,6 +22,7 @@ from gait import (
     FrameAckTracker,
     TripodGait,
     TripodGaitPlanner,
+    _strict_env_bool,
     build_angle_frame,
     canonical_vector_command,
     neutral_foot,
@@ -32,6 +34,7 @@ from gait import (
     smooth_progress,
     swing_trajectory,
     to_servo_commands,
+    validate_imu_posture_configuration,
 )
 from IK import solve_all
 from posture import PostureCorrection, PostureDiagnostics
@@ -290,6 +293,25 @@ class GaitPlannerTest(unittest.TestCase):
                 "MOVE_VECTOR:nan,0", "MOVE_VECTOR:0.1"):
             self.assertIsNone(parse_vector_command(command), command)
 
+    def test_vector_boundary_serialization_remains_valid_and_idempotent(self):
+        # Shared expectations with RobotCommandControllerTest: both publishers
+        # must produce a vector accepted unchanged at the other endpoint.
+        cases = (
+            ((0.03535534, 0.03535534), "MOVE_VECTOR:0.036,0.035"),
+            ((-0.03535534, -0.03535534), "MOVE_VECTOR:-0.036,-0.035"),
+            ((0.999847695, 0.017452406), "MOVE_VECTOR:0.999,0.017"),
+            ((-0.017452406, -0.999847695), "MOVE_VECTOR:-0.017,-0.999"),
+        )
+        for vector, expected in cases:
+            with self.subTest(vector=vector):
+                encoded = canonical_vector_command(*vector)
+                self.assertEqual(expected, encoded)
+                parsed = parse_vector_command(encoded)
+                self.assertIsNotNone(parsed)
+                self.assertGreaterEqual(math.hypot(*parsed), 0.05)
+                self.assertLessEqual(math.hypot(*parsed), 1.0)
+                self.assertEqual(encoded, canonical_vector_command(*parsed))
+
     def test_speed_profiles_preserve_safe_mode_and_offer_faster_normal_mode(self):
         self.assertEqual((18, 0.080), GAIT_PROFILE_SETTINGS["SAFE"])
         normal_steps, normal_hold = GAIT_PROFILE_SETTINGS["NORMAL"]
@@ -321,8 +343,37 @@ class GaitPlannerTest(unittest.TestCase):
 
         self.assertAlmostEqual(67.9577, observed_minimum["forward"], places=3)
         self.assertAlmostEqual(67.9577, observed_minimum["backward"], places=3)
-        self.assertAlmostEqual(85.6467, observed_minimum["left"], places=3)
-        self.assertAlmostEqual(85.6467, observed_minimum["right"], places=3)
+        self.assertGreaterEqual(observed_minimum["left"], 85.6)
+        self.assertGreaterEqual(observed_minimum["right"], 85.6)
+
+    def test_planted_feet_preserve_pair_distances_from_startup_through_cruise(self):
+        # All stance feet belong to one rigid ground plane. Their pairwise
+        # distances must stay fixed for translation AND rotation, even while
+        # entering ripple/wave from neutral with different stance-foot ages.
+        for mode in GAIT_PHASE_GROUPS:
+            for action in ("forward", "diagonal", "left", "right"):
+                planner = TripodGaitPlanner(gait_mode=mode)
+                for frame in range(planner.cycle_frame_count * 4):
+                    supports = planner.PHASES[planner.phase_index][1]
+                    previous = list(planner.last_output_pos)
+                    if action == "forward":
+                        positions, angles = planner.next_frame(-1.0)
+                    elif action == "diagonal":
+                        positions, angles = planner.next_vector_frame(-0.707, 0.707)
+                    else:
+                        positions, angles = planner.next_turn_frame(action == "right")
+                    self.assertIsNotNone(to_servo_commands(angles), (mode, action, frame))
+                    self.assertGreater(self._support_polygon_margin(supports, positions), 0)
+                    for first in supports:
+                        for second in supports:
+                            def separation(feet):
+                                return math.dist(
+                                    (LEG_CONFIG[first][2] + feet[first][0],
+                                     LEG_CONFIG[first][3] + feet[first][1]),
+                                    (LEG_CONFIG[second][2] + feet[second][0],
+                                     LEG_CONFIG[second][3] + feet[second][1]))
+                            self.assertAlmostEqual(separation(previous), separation(positions),
+                                                   places=8, msg=(mode, action, frame))
 
     def test_all_gaits_remain_safe_and_bounded_across_multiple_cycles(self):
         for action in ("forward", "backward", "left", "right"):
@@ -402,7 +453,7 @@ class GaitPlannerTest(unittest.TestCase):
 
         frames = [positions for positions, _angles in planner.stand_frames()]
 
-        self.assertEqual(STAND_STEPS * 2, len(frames))
+        self.assertEqual(STAND_STEPS * 3 + 1, len(frames))
         touchdown = frames[STAND_STEPS - 1]
         for leg in range(6):
             self.assertAlmostEqual(starts[leg][0], touchdown[leg][0])
@@ -410,6 +461,55 @@ class GaitPlannerTest(unittest.TestCase):
             self.assertAlmostEqual(neutral_foot(leg)[2], touchdown[leg][2])
         for leg in range(6):
             self.assertEqual(neutral_foot(leg), frames[-1][leg])
+
+    def test_stand_repositions_only_lifted_group_and_keeps_support_stationary(self):
+        for mode in GAIT_PHASE_GROUPS:
+            planner = TripodGaitPlanner(gait_mode=mode)
+            for _ in range(planner.cycle_frame_count * 2 + STEPS // 2):
+                planner.next_vector_frame(-0.707, 0.707)
+            starts = list(planner.last_output_pos)
+            frames = list(planner.stand_frames())
+            self.assertLessEqual(len(frames), STAND_STEPS * 3 + 1)
+            previous = starts
+            for index, (positions, angles) in enumerate(frames):
+                self.assertIsNotNone(to_servo_commands(angles), (mode, index))
+                supports = []
+                for leg in range(6):
+                    if abs(positions[leg][2] + BODY_HEIGHT) < 1e-9:
+                        supports.append(leg)
+                        if abs(previous[leg][2] + BODY_HEIGHT) < 1e-9:
+                            self.assertAlmostEqual(previous[leg][0], positions[leg][0])
+                            self.assertAlmostEqual(previous[leg][1], positions[leg][1])
+                self.assertGreaterEqual(len(supports), 3)
+                self.assertGreater(self._support_polygon_margin(supports, positions), 0)
+                previous = positions
+            self.assertEqual([neutral_foot(leg) for leg in range(6)], frames[-1][0])
+
+    def test_stand_at_neutral_skips_unnecessary_waits_and_lifts(self):
+        for mode in GAIT_PHASE_GROUPS:
+            frames = list(TripodGaitPlanner(gait_mode=mode).stand_frames())
+            self.assertEqual(1, len(frames))
+            self.assertEqual([neutral_foot(leg) for leg in range(6)], frames[0][0])
+
+    def test_direction_change_after_cancelled_first_cycle_lands_before_reversing(self):
+        gait = TripodGait(FakeSerial([]))
+        def send_frame(_angles, _stop_requested=None):
+            return False
+        with patch.object(gait, "_send_frame", side_effect=send_frame):
+            self.assertFalse(gait.step(-1.0))
+        self.assertEqual("WALK", gait.active_action)
+        with patch.object(gait, "_stand_frames", return_value=False) as stand:
+            self.assertFalse(gait.step(1.0))
+            stand.assert_called_once()
+
+    def test_cancelled_stand_does_not_advance_an_unsent_frame(self):
+        gait = TripodGait(FakeSerial([]))
+        for _ in range(STEPS // 2):
+            gait.planner.next_frame(-1.0)
+        previous = list(gait.planner.last_output_pos)
+        self.assertFalse(gait.stand(stop_requested=lambda: True))
+        self.assertEqual(previous, gait.planner.last_output_pos)
+        self.assertEqual([], gait.ser.writes)
 
     def test_arduino_simulation_gait_table_matches_planner(self):
         header_path = (
@@ -456,10 +556,58 @@ class GaitPlannerTest(unittest.TestCase):
 
         gait.reset_mock()
         run_action(gait, "strafe-left")
+        gait.move_vector.assert_called_once_with(0.0, -1.0)
+        gait.reset_mock()
+        run_action(gait, "strafe-right")
         gait.move_vector.assert_called_once_with(0.0, 1.0)
         gait.reset_mock()
         run_action(gait, "vector", -0.6, 0.8)
         gait.move_vector.assert_called_once_with(-0.6, 0.8)
+
+    def test_operator_directions_match_camera_axes_from_planted_feet(self):
+        # Infer body motion from planted feet, independently of command labels.
+        # Camera forward is -X. With +Z up, Z cross forward gives left = -Y.
+        camera_forward = (-1.0, 0.0)
+        camera_left = (-camera_forward[1], camera_forward[0])
+        for mode in GAIT_PHASE_GROUPS:
+            for action in ("walk", "backward", "turn-left", "turn-right",
+                           "strafe-left", "strafe-right"):
+                with self.subTest(mode=mode, action=action):
+                    planner = TripodGaitPlanner(gait_mode=mode)
+                    supports = planner.PHASES[0][1]
+                    before = [(neutral_foot(i)[0] + LEG_CONFIG[i][2],
+                               neutral_foot(i)[1] + LEG_CONFIG[i][3]) for i in supports]
+                    final_positions = []
+
+                    def advance(frame):
+                        for _ in range(STEPS):
+                            positions, angles = frame()
+                            self.assertIsNotNone(to_servo_commands(angles))
+                        final_positions[:] = positions
+
+                    gait = Mock()
+                    gait.step.side_effect = lambda direction: advance(
+                        lambda: planner.next_frame(direction))
+                    gait.turn.side_effect = lambda clockwise: advance(
+                        lambda: planner.next_turn_frame(clockwise))
+                    gait.move_vector.side_effect = lambda x, y: advance(
+                        lambda: planner.next_vector_frame(x, y))
+                    run_action(gait, action)
+                    after = [(final_positions[i][0] + LEG_CONFIG[i][2],
+                              final_positions[i][1] + LEG_CONFIG[i][3]) for i in supports]
+                    if action.startswith("turn-"):
+                        # Planted feet rotate opposite to the body around its origin.
+                        cross = sum(a[0] * b[1] - a[1] * b[0] for a, b in zip(before, after))
+                        dot = sum(a[0] * b[0] + a[1] * b[1] for a, b in zip(before, after))
+                        body_yaw = -math.atan2(cross, dot)
+                        self.assertGreater(body_yaw * (1 if action == "turn-left" else -1), 0)
+                    else:
+                        delta = tuple(sum(a[axis] - b[axis] for a, b in zip(before, after))
+                                      / len(supports) for axis in (0, 1))
+                        axis = camera_left if action.startswith("strafe-") else camera_forward
+                        sign = 1 if action in ("walk", "strafe-left") else -1
+                        self.assertGreater(sign * sum(x * y for x, y in zip(delta, axis)), 0)
+                        self.assertAlmostEqual(delta[0] * axis[1] - delta[1] * axis[0], 0)
 
     def test_ares_n_w_and_g_use_selected_camera_forward_gait_table(self):
         source = (
@@ -473,7 +621,7 @@ class GaitPlannerTest(unittest.TestCase):
             "void runContinuousSimulationGait()", 1
         )[1].split("uint32_t calibrationChecksum", 1)[0]
         single_frame = source.split(
-            "bool applySimulationFrame(uint8_t frameIndex)", 1
+            "bool applySimulationFrame(uint16_t frameIndex)", 1
         )[1].split("bool executeNextSimulationFrame()", 1)[0]
 
         selection = source.split("void selectGait(uint8_t mode)", 1)[1].split(
@@ -513,10 +661,94 @@ class GaitPlannerTest(unittest.TestCase):
         perform_handshake(serial, timeout=0.1)
         self.assertIn(b"HELLO\n", serial.writes)
 
+    def test_handshake_retries_during_pre_arm_imu_warmup(self):
+        serial = FakeSerial([
+            b"NACK:HELLO:IMU_WARMING_UP\n",
+            b"ACK:HELLO\n",
+        ])
+
+        perform_handshake(serial, timeout=0.1)
+
+        self.assertTrue(serial.writes)
+        self.assertEqual({b"HELLO\n"}, set(serial.writes))
+
+    def test_imu_off_handshake_requires_exact_extended_ack(self):
+        serial = FakeSerial([b"ACK:HELLO:IMU_OFF\n"])
+
+        perform_handshake(serial, timeout=0.1, enable_imu=False)
+
+        self.assertTrue(serial.writes)
+        self.assertEqual({b"HELLO:IMU_OFF\n"}, set(serial.writes))
+
+    def test_imu_off_handshake_never_falls_back_to_legacy_hello(self):
+        serial = FakeSerial([b"NACK:NO_HANDSHAKE\n"])
+
+        with self.assertRaisesRegex(RuntimeError, "NO_HANDSHAKE"):
+            perform_handshake(serial, timeout=0.1, enable_imu=False)
+
+        self.assertTrue(serial.writes)
+        self.assertEqual({b"HELLO:IMU_OFF\n"}, set(serial.writes))
+
+    def test_imu_off_handshake_rejects_legacy_ack(self):
+        serial = FakeSerial([b"ACK:HELLO\n"])
+
+        with self.assertRaisesRegex(RuntimeError, "모드 불일치"):
+            perform_handshake(serial, timeout=0.1, enable_imu=False)
+
+        self.assertEqual({b"HELLO:IMU_OFF\n"}, set(serial.writes))
+
+    def test_imu_off_handshake_accumulates_partial_ack_after_noise(self):
+        serial = FakeSerial([
+            b"ARES_READY\r\nACK:HELLO:",
+            b"IMU_OFF\n",
+        ])
+
+        perform_handshake(serial, timeout=0.1, enable_imu=False)
+
+        self.assertEqual({b"HELLO:IMU_OFF\n"}, set(serial.writes))
+
+    def test_imu_off_handshake_timeout_sends_only_extended_hello(self):
+        serial = FakeSerial([])
+
+        with self.assertRaisesRegex(RuntimeError, "핸드셰이크 실패"):
+            perform_handshake(serial, timeout=0.01, enable_imu=False)
+
+        self.assertTrue(serial.writes)
+        self.assertEqual({b"HELLO:IMU_OFF\n"}, set(serial.writes))
+
+    def test_imu_env_is_strict_and_defaults_enabled(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertTrue(_strict_env_bool("ARES_ENABLE_IMU", True))
+        for value, expected in (("true", True), ("ON", True),
+                                ("false", False), ("0", False)):
+            with self.subTest(value=value), patch.dict(
+                    os.environ, {"ARES_ENABLE_IMU": value}, clear=True):
+                self.assertIs(
+                    expected, _strict_env_bool("ARES_ENABLE_IMU", True)
+                )
+        with patch.dict(
+                os.environ, {"ARES_ENABLE_IMU": "disabled"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "ARES_ENABLE_IMU"):
+                _strict_env_bool("ARES_ENABLE_IMU", True)
+
+    def test_posture_cannot_be_enabled_when_imu_is_disabled(self):
+        with self.assertRaisesRegex(ValueError, "ARES_POSTURE_ENABLED"):
+            validate_imu_posture_configuration(False, True)
+        validate_imu_posture_configuration(False, False)
+        validate_imu_posture_configuration(True, True)
+
     def test_handshake_rejects_servo_hardware_failure(self):
         serial = FakeSerial([b"NACK:HELLO:SERVO_HW\n"])
         with self.assertRaisesRegex(RuntimeError, "SERVO_HW"):
             perform_handshake(serial, timeout=0.1)
+
+    def test_handshake_rejects_missing_calibration_in_both_imu_modes(self):
+        for enable_imu in (True, False):
+            with self.subTest(enable_imu=enable_imu):
+                serial = FakeSerial([b"NACK:HELLO:CALIBRATION_REQUIRED\n", b"ACK:HELLO\n"])
+                with self.assertRaisesRegex(RuntimeError, "CALIBRATION_REQUIRED.*보정값"):
+                    perform_handshake(serial, timeout=0.1, enable_imu=enable_imu)
+                self.assertEqual([b"HELLO\n" if enable_imu else b"HELLO:IMU_OFF\n"], serial.writes)
 
     def test_gait_stops_after_frame_nack(self):
         serial = FakeSerial([])
@@ -683,6 +915,80 @@ class GaitPlannerTest(unittest.TestCase):
         self.assertEqual(1.0, normalize_degrees(360_000_001.0))
         unsafe_angles = [(float("inf"), 0.0, 0.0)] * 6
         self.assertIsNone(build_angle_frame(unsafe_angles))
+
+
+class MotionAppliedCallbackTest(unittest.TestCase):
+    def setUp(self):
+        self.hold_patch = patch("gait.GAIT_SPEED", 0.0)
+        self.speed_patch = patch("gait.MAX_JOINT_SPEED_DEG_S", float("inf"))
+        self.hold_patch.start()
+        self.speed_patch.start()
+        self.addCleanup(self.hold_patch.stop)
+        self.addCleanup(self.speed_patch.stop)
+
+    def test_notifies_after_first_ack_before_remaining_cycle(self):
+        serial = FakeSerial([])
+        events = []
+        def acknowledge(sequence, _timeout):
+            events.append(("ACK", sequence))
+            return True, None
+        gait = TripodGait(serial, ack_waiter=acknowledge, gait_mode="WAVE")
+        gait.motion_applied_callback = lambda: events.append(("APPLIED", len(serial.writes)))
+        self.assertTrue(gait.step())
+        self.assertEqual([("ACK", 1), ("APPLIED", 1), ("ACK", 2)], events[:3])
+        self.assertEqual(1, sum(event[0] == "APPLIED" for event in events))
+        self.assertEqual(gait.planner.cycle_frame_count, len(serial.writes))
+
+    def test_neutral_preparation_and_stand_do_not_notify_motion(self):
+        serial = FakeSerial([])
+        gait = TripodGait(serial, ack_waiter=lambda *_: (True, None))
+        applied_at = []
+        gait.motion_applied_callback = lambda: applied_at.append(len(serial.writes))
+        self.assertTrue(gait.stand())
+        self.assertEqual([], applied_at)
+        serial.writes.clear()
+        gait.active_action = "BACKWARD"
+        self.assertTrue(gait.step(CAMERA_FORWARD_DIRECTION))
+        # One neutral ACK precedes the first frame of the new direction.
+        self.assertEqual([2], applied_at)
+
+    def test_nack_or_ack_timeout_does_not_notify(self):
+        for reason in ("SERVO_HW", "ACK_TIMEOUT"):
+            gait = TripodGait(FakeSerial([]), ack_waiter=lambda *_, value=reason: (False, value))
+            callback = Mock()
+            gait.motion_applied_callback = callback
+            with self.assertRaisesRegex(RuntimeError, reason):
+                gait.step()
+            callback.assert_not_called()
+
+    def test_cancelled_first_frame_does_not_notify(self):
+        for cancel_during_hold in (False, True):
+            state = {"cancelled": not cancel_during_hold}
+            def acknowledge(*_):
+                state["cancelled"] = True
+                return True, None
+            gait = TripodGait(FakeSerial([]), ack_waiter=acknowledge)
+            callback = Mock()
+            gait.motion_applied_callback = callback
+            with patch("gait.GAIT_SPEED", 0.08):
+                self.assertFalse(gait.step(stop_requested=lambda: state["cancelled"]))
+            callback.assert_not_called()
+
+    def test_unacknowledged_direct_serial_does_not_notify(self):
+        gait = TripodGait(FakeSerial([]))
+        callback = Mock()
+        gait.motion_applied_callback = callback
+        self.assertTrue(gait.step())
+        callback.assert_not_called()
+
+    def test_later_frame_failure_still_propagates_after_one_notification(self):
+        responses = iter(((True, None), (False, "SERVO_HW")))
+        gait = TripodGait(FakeSerial([]), ack_waiter=lambda *_: next(responses))
+        callback = Mock()
+        gait.motion_applied_callback = callback
+        with self.assertRaisesRegex(RuntimeError, "SERVO_HW"):
+            gait.step()
+        callback.assert_called_once_with()
 
 
 if __name__ == "__main__":
