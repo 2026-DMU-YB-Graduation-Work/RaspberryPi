@@ -22,6 +22,7 @@ from gait import (
     FrameAckTracker,
     TripodGait,
     TripodGaitPlanner,
+    _bounded_env_float,
     _strict_env_bool,
     build_angle_frame,
     canonical_vector_command,
@@ -59,6 +60,17 @@ class FakeSerial:
 
 
 class GaitPlannerTest(unittest.TestCase):
+    def test_frame_ack_timeout_configuration_is_finite_and_watchdog_bounded(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(0.75, _bounded_env_float(
+                "ARES_FRAME_ACK_TIMEOUT_SEC", 0.75, 0.25, 0.90))
+        for value in ("nan", "inf", "0.24", "0.91", "not-a-number"):
+            with self.subTest(value=value), \
+                    patch.dict(os.environ, {"ARES_FRAME_ACK_TIMEOUT_SEC": value}):
+                with self.assertRaises(ValueError):
+                    _bounded_env_float(
+                        "ARES_FRAME_ACK_TIMEOUT_SEC", 0.75, 0.25, 0.90)
+
     @staticmethod
     def _support_polygon_margin(stance_legs, positions):
         points = sorted({
@@ -180,6 +192,35 @@ class GaitPlannerTest(unittest.TestCase):
             held_for,
             FRAME_HOLD_AFTER_ACK_SEC + 0.0021,
         )
+
+    def test_stop_during_ack_hold_does_not_send_next_frame_early(self):
+        for _, hold in GAIT_PROFILE_SETTINGS.values():
+            with self.subTest(hold=hold):
+                clock = {"now": 10.0}
+                writes = []
+                port = FakeSerial([])
+                port.write = lambda frame: writes.append((clock["now"], frame))
+                ack_at = []
+
+                def acknowledge(*_):
+                    clock["now"] += 0.037
+                    ack_at.append(clock["now"])
+                    return True, None
+
+                def sleep(duration):
+                    clock["now"] += duration
+
+                gait = TripodGait(port, ack_waiter=acknowledge)
+                angles = solve_all([neutral_foot(index) for index in range(6)])
+                with patch("gait.GAIT_SPEED", hold), \
+                        patch("gait.time.monotonic", side_effect=lambda: clock["now"]), \
+                        patch("gait.time.sleep", side_effect=sleep):
+                    # A STOP arriving immediately after ACK must cancel the old
+                    # action, but cannot bypass the already-started frame hold.
+                    self.assertFalse(gait._send_frame(angles, stop_requested=lambda: True))
+                    self.assertTrue(gait._send_frame(angles))
+                self.assertGreaterEqual(writes[1][0] - ack_at[0], hold)
+                self.assertLess(writes[1][0] - ack_at[0], hold + 0.0021)
 
     def test_s_curve_has_continuous_velocity_and_acceleration_at_boundaries(self):
         """The easing law must not command an acceleration step at lift/landing."""
@@ -759,14 +800,63 @@ class GaitPlannerTest(unittest.TestCase):
 
         self.assertEqual(1, len(serial.writes))
 
-    def test_gait_stops_after_ack_timeout(self):
+    def test_gait_retries_same_frame_within_limit_then_stops_after_timeout(self):
         serial = FakeSerial([])
         gait = TripodGait(serial, ack_waiter=lambda _seq, _timeout: (False, "ACK_TIMEOUT"))
 
         with self.assertRaisesRegex(RuntimeError, "ACK_TIMEOUT"):
             gait.step()
 
-        self.assertEqual(1, len(serial.writes))
+        self.assertEqual(5, len(serial.writes))
+        self.assertTrue(all(value == serial.writes[0]
+                            for value in serial.writes))
+
+    def test_gait_accepts_ack_from_same_sequence_retry(self):
+        serial = FakeSerial([])
+        responses = iter(((False, "ACK_TIMEOUT"), (True, None)))
+        waits = []
+
+        def wait(sequence, timeout):
+            waits.append((sequence, timeout))
+            return next(responses)
+
+        gait = TripodGait(serial, ack_waiter=wait)
+        with patch("gait.GAIT_SPEED", 0.0):
+            self.assertTrue(gait._send_frame(
+                solve_all([neutral_foot(index) for index in range(6)])
+            ))
+
+        self.assertEqual(2, len(serial.writes))
+        self.assertEqual(serial.writes[0], serial.writes[1])
+        self.assertEqual([1, 1], [sequence for sequence, _ in waits])
+        self.assertLessEqual(waits[0][1], 0.20)
+        self.assertLessEqual(waits[1][1], 0.20)
+
+    def test_gait_retries_detected_wire_corruption_once(self):
+        neutral = solve_all([neutral_foot(index) for index in range(6)])
+        for first_reason in ("BAD_SHAPE", "ANGLE_RANGE", "CHECKSUM"):
+            with self.subTest(reason=first_reason):
+                serial = FakeSerial([])
+                responses = iter(((False, first_reason), (True, None)))
+                gait = TripodGait(
+                    serial,
+                    ack_waiter=lambda _sequence, _timeout: next(responses),
+                )
+                with patch("gait.GAIT_SPEED", 0.0):
+                    self.assertTrue(gait._send_frame(neutral))
+                self.assertEqual(2, len(serial.writes))
+                self.assertEqual(serial.writes[0], serial.writes[1])
+
+    def test_angle_frame_contains_valid_fnv_checksum(self):
+        frame = build_angle_frame(
+            solve_all([neutral_foot(index) for index in range(6)]), 17
+        ).rstrip("\n")
+        prefix, checksum_text = frame.rsplit(',"crc":', 1)
+        checksum = 2166136261
+        for value in prefix.encode("ascii"):
+            checksum ^= value
+            checksum = (checksum * 16777619) & 0xFFFFFFFF
+        self.assertEqual(checksum, int(checksum_text[:-1]))
 
     def test_posture_diagnostic_commits_only_after_frame_ack(self):
         neutral_angles = solve_all([neutral_foot(index) for index in range(6)])

@@ -7,6 +7,8 @@ import re
 import ssl
 import time
 import threading
+import uuid
+from datetime import datetime, timezone
 from collections import OrderedDict
 from pathlib import Path
 import paho.mqtt.client as mqtt
@@ -89,19 +91,43 @@ if MQTT_MAX_QUEUED_MESSAGES < (
 NOMINAL_SPEED_MPS = max(0.0, float(os.getenv("ARES_NOMINAL_SPEED_MPS", "0.08")))
 NOMINAL_TURN_RATE_DPS = max(0.0, float(os.getenv("ARES_NOMINAL_TURN_RATE_DPS", "20")))
 
-ENABLE_YOLO = os.getenv("ARES_ENABLE_YOLO", "false").lower() in ("1", "true", "yes")
+ENABLE_YOLO = os.getenv("ARES_ENABLE_YOLO", "true").lower() in ("1", "true", "yes")
+CAMERA_WIDTH = int(os.getenv("ARES_CAMERA_WIDTH", "640"))
+CAMERA_HEIGHT = int(os.getenv("ARES_CAMERA_HEIGHT", "480"))
+YOLO_IMAGE_SIZE = int(os.getenv("ARES_YOLO_IMAGE_SIZE", "320"))
+YOLO_CONFIDENCE = float(os.getenv("ARES_YOLO_CONFIDENCE", "0.5"))
+YOLO_MAX_FPS = float(os.getenv("ARES_YOLO_MAX_FPS", "5"))
+JPEG_QUALITY = int(os.getenv("ARES_VIDEO_JPEG_QUALITY", "80"))
+if not 160 <= CAMERA_WIDTH <= 3840 or not 120 <= CAMERA_HEIGHT <= 2160:
+    raise RuntimeError("카메라 해상도는 너비 160~3840, 높이 120~2160이어야 합니다.")
+if not 160 <= YOLO_IMAGE_SIZE <= 1280 or YOLO_IMAGE_SIZE % 32:
+    raise RuntimeError("ARES_YOLO_IMAGE_SIZE는 160~1280의 32배수여야 합니다.")
+if not 0 < YOLO_CONFIDENCE <= 1 or not 0 < YOLO_MAX_FPS <= 30:
+    raise RuntimeError("YOLO confidence는 (0, 1], FPS는 (0, 30]이어야 합니다.")
+if not 40 <= JPEG_QUALITY <= 95:
+    raise RuntimeError("ARES_VIDEO_JPEG_QUALITY는 40~95여야 합니다.")
 model = None
+yolo_load_error = None
+
+
+def resolve_yolo_model_path(value):
+    path = Path(value)
+    if not path.is_absolute():
+        path = Path(__file__).resolve().parent / path
+    if not path.exists():
+        raise FileNotFoundError(f"YOLO 모델 경로가 없습니다: {path}")
+    return path
+
+
 if ENABLE_YOLO:
     try:
+        model_path = resolve_yolo_model_path(
+            os.getenv("ARES_YOLO_MODEL", "yolov8n.pt"))
         from ultralytics import YOLO
-        model_path = Path(os.getenv("ARES_YOLO_MODEL", "yolov8n.pt"))
-        if not model_path.is_absolute():
-            model_path = Path(__file__).with_name(model_path.name)
-        if not model_path.is_file():
-            raise FileNotFoundError(f"YOLO 모델 파일이 없습니다: {model_path}")
         model = YOLO(str(model_path))
     except Exception as exc:
-        print(f"[Video] YOLO 모델 로드 실패, 원본 영상만 송출: {exc}")
+        yolo_load_error = str(exc)[:200]
+        print(f"[Video] YOLO 모델 로드 실패, 분석 영상 사용 불가: {exc}")
 
 # MQTT
 MQTT_TOPIC_SENSORS = f"hexapod/{ROBOT_ID}/sensors"
@@ -1385,17 +1411,29 @@ def publish_sensor_data(sensor_data):
     )
 
 
-def publish_person_alert(detection_confidence, completion=None):
-
-    position = robot_motion.position_snapshot()
+def publish_person_alert(detection_confidence, completion=None, *, detection=None):
+    detection = detection or {}
+    position = detection.get("position") or robot_motion.position_snapshot()
+    timestamp = detection.get("timestamp", int(time.time() * 1000))
     payload = {
         "robotId": ROBOT_ID,
-        "timestamp": int(time.time() * 1000),
+        "timestamp": timestamp,
+        "detectedAt": datetime.fromtimestamp(
+            timestamp / 1000, timezone.utc).isoformat(timespec="milliseconds"),
+        "eventId": detection.get("eventId") or f"{ROBOT_ID}:{uuid.uuid4().hex}",
+        "objectType": "person",
         "detectionConfidence": round(float(detection_confidence), 4),
         "posX": position["posX"],
         "posY": position["posY"],
         "heading": position["heading"],
+        "estimated": True,
+        "positionEstimated": True,
+        "locationSource": "DEAD_RECKONING",
+        "positionSource": "DEAD_RECKONING",
     }
+    for field in ("frameWidth", "frameHeight", "boundingBox"):
+        if field in detection:
+            payload[field] = detection[field]
     return _publish_qos1(
         MQTT_TOPIC_ALERT,
         json.dumps(payload, separators=(",", ":")),
@@ -1750,8 +1788,11 @@ class VideoStream:
         self.frame_id = 0
         self.running = False
         self.yolo_enabled = model is not None
+        self.yolo_error = yolo_load_error
+        self.last_frame_at = None
         self.person_present = False
         self.person_missing_frames = 0
+        self.person_event = None
         self.last_alert_attempt_at = float("-inf")
         self.last_alert_success_at = float("-inf")
         self.alert_pending = False
@@ -1770,7 +1811,11 @@ class VideoStream:
 
     def _open_camera(self):
         camera = Picamera2()
-        config = camera.create_video_configuration(main={"size": (640, 480)})
+        # Picamera2 RGB888 arrays are BGR byte order for OpenCV and Ultralytics.
+        config = camera.create_video_configuration(main={
+            "size": (CAMERA_WIDTH, CAMERA_HEIGHT),
+            "format": "RGB888",
+        })
         camera.configure(config)
         camera.start()
         self.camera = camera
@@ -1802,49 +1847,83 @@ class VideoStream:
                     time.sleep(2.0)
                     continue
             try:
+                started_at = time.monotonic()
                 frame = self.camera.capture_array()
-                frame = frame[:, :, :3]
-                frame = frame[:, :, ::-1]
+                captured_at = int(time.time() * 1000)
+                capture_position = (
+                    robot_motion.position_snapshot() if self.yolo_enabled else None)
+                if frame.ndim != 3 or frame.shape[2] != 3:
+                    raise RuntimeError(f"예상하지 않은 카메라 프레임 형식: {frame.shape}")
                 annotated_frame = frame
+                detection = None
                 if self.yolo_enabled:
-                    try:
-                        results = model(
-                            frame,
-                            imgsz=320,
-                            conf=0.5,
-                            device='cpu',
-                            verbose=False
-                        )
-                        result = results[0]
-                        annotated_frame = result.plot()
-                        person_confidences = [
-                            confidence
-                            for class_id, confidence in zip(
-                                result.boxes.cls.tolist(),
-                                result.boxes.conf.tolist(),
-                            )
-                            if int(class_id) == 0
-                        ]
-                        self._update_person_detection(
-                            max(person_confidences) if person_confidences else None
-                        )
-                    except Exception as exc:
-                        self.yolo_enabled = False
-                        print(f"[Video] YOLO 비활성화 후 원본 영상 송출: {exc}")
-                encoded, buffer = cv2.imencode('.jpg', annotated_frame)
+                    results = model(
+                        frame,
+                        imgsz=YOLO_IMAGE_SIZE,
+                        conf=YOLO_CONFIDENCE,
+                        classes=[0],
+                        device="cpu",
+                        verbose=False,
+                    )
+                    result = results[0]
+                    annotated_frame = result.plot()
+                    confidences = result.boxes.conf.tolist()
+                    classes = result.boxes.cls.tolist()
+                    people = [i for i, class_id in enumerate(classes)
+                              if int(class_id) == 0]
+                    if people:
+                        best = max(people, key=lambda i: confidences[i])
+                        x1, y1, x2, y2 = result.boxes.xyxy.tolist()[best]
+                        height, width = frame.shape[:2]
+                        x1 = max(0.0, min(float(x1), float(width)))
+                        y1 = max(0.0, min(float(y1), float(height)))
+                        x2 = max(x1, min(float(x2), float(width)))
+                        y2 = max(y1, min(float(y2), float(height)))
+                        detection = {
+                            "timestamp": captured_at,
+                            "position": capture_position,
+                            "frameWidth": width,
+                            "frameHeight": height,
+                            "boundingBox": {
+                                "x": x1, "y": y1,
+                                "width": x2 - x1, "height": y2 - y1,
+                            },
+                            "confidence": confidences[best],
+                        }
+                encoded, buffer = cv2.imencode(
+                    '.jpg', annotated_frame,
+                    [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY],
+                )
                 if not encoded:
-                    continue
-
+                    raise RuntimeError("JPEG 인코딩 실패")
                 with self.condition:
                     self.latest_frame = buffer.tobytes()
+                    self.last_frame_at = time.monotonic()
+                    self.yolo_error = None
                     self.frame_id += 1
                     self.condition.notify_all()
+                if self.yolo_enabled:
+                    # Inference on an old capture must not create a fresh alert.
+                    if detection and time.time() * 1000 - captured_at > 5000:
+                        detection = None
+                    self._update_person_detection(
+                        detection["confidence"] if detection else None,
+                        detection=detection,
+                    )
+                remaining = 1 / YOLO_MAX_FPS - (time.monotonic() - started_at)
+                if remaining > 0:
+                    time.sleep(remaining)
             except Exception as exc:
+                with self.condition:
+                    self.latest_frame = None
+                    self.last_frame_at = None
+                    self.yolo_error = str(exc)[:200]
+                    self.condition.notify_all()
                 self._close_camera()
-                print(f"[Video] 프레임 처리 실패, 카메라 재연결 예정: {exc}")
+                print(f"[Video] 프레임/YOLO 처리 실패, 카메라 재연결 예정: {exc}")
                 time.sleep(1.0)
 
-    def _update_person_detection(self, confidence):
+    def _update_person_detection(self, confidence, detection=None):
         if confidence is not None:
             now = time.monotonic()
             with self.alert_state_lock:
@@ -1858,16 +1937,22 @@ class VideoStream:
                         PERSON_ALERT_COOLDOWN_SEC,
                         PERSON_ALERT_RETRY_SEC):
                     return
+                if self.person_event is None:
+                    self.person_event = dict(detection or {})
+                    self.person_event["eventId"] = (
+                        self.person_event.get("eventId")
+                        or f"{ROBOT_ID}:{uuid.uuid4().hex}"
+                    )
+                event = self.person_event
                 self.last_alert_attempt_at = now
                 self.alert_attempt_token += 1
                 attempt_token = self.alert_attempt_token
                 self.alert_pending = True
 
+            callback = lambda confirmed, reason, token=attempt_token: (
+                self._complete_person_alert(token, confirmed, reason))
             submitted = publish_person_alert(
-                confidence,
-                lambda confirmed, reason, token=attempt_token:
-                    self._complete_person_alert(token, confirmed, reason),
-            )
+                confidence, callback, detection=event)
             if not submitted:
                 self._complete_person_alert(
                     attempt_token, False, "PUBLISH_SUBMISSION_FAILED"
@@ -1875,10 +1960,11 @@ class VideoStream:
             return
 
         with self.alert_state_lock:
-            if self.person_present:
+            if self.person_event is not None and not self.alert_pending:
                 self.person_missing_frames += 1
                 if self.person_missing_frames >= 15:
                     self.person_present = False
+                    self.person_event = None
                     self.person_missing_frames = 0
 
     def _complete_person_alert(self, attempt_token, confirmed, reason=None):
@@ -1897,10 +1983,12 @@ class VideoStream:
         try:
             while True:
                 with self.condition:
-                    self.condition.wait_for(
+                    if not self.condition.wait_for(
                         lambda: self.latest_frame is not None
-                        and self.frame_id != last_frame_id
-                    )
+                        and self.frame_id != last_frame_id,
+                        timeout=5.0,
+                    ):
+                        return
                     frame_bytes = self.latest_frame
                     last_frame_id = self.frame_id
 
@@ -1919,6 +2007,8 @@ def video_feed():
     provided_key = request.headers.get("X-Ares-Video-Key", "")
     if not hmac.compare_digest(provided_key, VIDEO_ACCESS_KEY):
         abort(401)
+    if ENABLE_YOLO and model is None:
+        abort(503)
     video_stream.start()
     return Response(
         video_stream.generate(),
@@ -1940,8 +2030,12 @@ def health():
     arduino_ready = bool(robot_motion.is_hardware_ready())
     mqtt_ready = mqtt_connected.is_set()
     mqtt_publish_ready = mqtt_publish_confirmed.is_set()
-    healthy = (camera_ready and video_worker and arduino_ready
-               and mqtt_ready and mqtt_publish_ready)
+    video_fresh = (video_stream.last_frame_at is not None
+                   and time.monotonic() - video_stream.last_frame_at <= 5.0)
+    healthy = (camera_ready and video_worker and video_fresh and arduino_ready
+               and mqtt_ready and mqtt_publish_ready
+               and (not ENABLE_YOLO or (
+                   video_stream.yolo_enabled and video_stream.yolo_error is None)))
     return {
         "status": "ok" if healthy else "degraded",
         "camera": camera_ready,
@@ -1949,12 +2043,15 @@ def health():
         "mqtt": mqtt_ready,
         "mqttPublishConfirmed": mqtt_publish_ready,
         "videoWorker": video_worker,
+        "videoFresh": video_fresh,
         "yolo": video_stream.yolo_enabled,
+        "yoloError": video_stream.yolo_error,
     }
 
 
 if __name__ == "__main__":
-    video_stream.start()
+    if not ENABLE_YOLO or model is not None:
+        video_stream.start()
     hardware_supervisor.start()
     start_mqtt_client()
     print("Flask 서버 실행 중...")

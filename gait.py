@@ -91,6 +91,18 @@ def _strict_env_bool(name: str, default: bool) -> bool:
     raise ValueError(f"{name} must be true or false")
 
 
+def _bounded_env_float(name: str, default: float,
+                       minimum: float, maximum: float) -> float:
+    raw = os.getenv(name)
+    try:
+        value = default if raw is None else float(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a number") from exc
+    if not math.isfinite(value) or not minimum <= value <= maximum:
+        raise ValueError(f"{name} must be between {minimum} and {maximum}")
+    return value
+
+
 def validate_imu_posture_configuration(
         imu_enabled: bool, posture_enabled: bool) -> None:
     if posture_enabled and not imu_enabled:
@@ -128,7 +140,21 @@ GAIT_SPEED   = FRAME_HOLD_AFTER_ACK_SEC
 STAND_STEPS  = 18      # 현재 자세에서 중립 자세까지의 보간 프레임 수
 TURN_ANGLE_DEG = 10.0  # 한 회전 사이클의 발끝 목표 각도
 MAX_JOINT_SPEED_DEG_S = 240.0
-FRAME_ACK_TIMEOUT = 0.25
+# Pi 4B camera/MQTT scheduling and an in-progress UART telemetry record can
+# delay delivery of an otherwise valid ACK. Keep the limit below the Mega's
+# 1 s motion watchdog so a missing ACK still fails closed before its lease.
+FRAME_ACK_TIMEOUT = _bounded_env_float(
+    "ARES_FRAME_ACK_TIMEOUT_SEC", 0.75, 0.25, 0.90
+)
+# A retry must finish before main.ino's 1 s motion watchdog can latch.  The
+# deadline is measured from the first host write, so USB/UART transmission and
+# Arduino parsing time are included conservatively.
+FRAME_RETRY_DEADLINE_SEC = 0.95
+FRAME_ACK_ATTEMPT_TIMEOUT_SEC = min(0.20, FRAME_ACK_TIMEOUT)
+FRAME_MAX_RETRIES = 4
+FRAME_RETRYABLE_REASONS = frozenset({
+    "ACK_TIMEOUT", "BAD_SHAPE", "ANGLE_RANGE", "CHECKSUM",
+})
 
 COXA_CMD_MIN, COXA_CMD_MAX = -45.0, 45.0
 LEFT_FEMUR_CMD_MIN, LEFT_FEMUR_CMD_MAX = -100.0, 10.0
@@ -330,6 +356,7 @@ def connect_serial(enable_imu: bool = ENABLE_IMU) -> serial.Serial:
             SERIAL_BAUD,
             timeout=SERIAL_TIMEOUT,
             write_timeout=SERIAL_WRITE_TIMEOUT,
+            exclusive=True,
         )
     except PermissionError as exc:
         raise RuntimeError(
@@ -572,11 +599,17 @@ def build_angle_frame(
     if command_angles is None:
         return None
 
-    return json.dumps({
+    payload = json.dumps({
         "seq": sequence,
         "L": [command_angles[0], command_angles[1], command_angles[2]],
         "R": [command_angles[3], command_angles[4], command_angles[5]],
-    }, separators=(",", ":")) + "\n"
+    }, separators=(",", ":"))
+    checksum_input = payload[:-1]
+    checksum = 2166136261
+    for value in checksum_input.encode("ascii"):
+        checksum ^= value
+        checksum = (checksum * 16777619) & 0xFFFFFFFF
+    return f'{checksum_input},"crc":{checksum}}}\n'
 
 
 def to_servo_commands(angles: list[tuple[float, float, float] | None]) \
@@ -659,6 +692,7 @@ class TripodGait:
 
         sequence = self.sequence
         self.sequence = (self.sequence + 1) & 0x7FFFFFFF
+        first_write_at = time.monotonic()
         try:
             if not send_angles(self.ser, angles, sequence):
                 raise RuntimeError("보행 프레임 직렬화에 실패했습니다.")
@@ -667,11 +701,42 @@ class TripodGait:
             raise
 
         if self.ack_waiter is not None:
-            try:
-                accepted, reason = self.ack_waiter(sequence, FRAME_ACK_TIMEOUT)
-            except Exception:
-                self.planner.invalidate_posture()
-                raise
+            accepted = False
+            reason = "ACK_TIMEOUT"
+            retry_count = 0
+            deadline = first_write_at + FRAME_RETRY_DEADLINE_SEC
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    reason = "ACK_TIMEOUT"
+                    break
+                try:
+                    accepted, reason = self.ack_waiter(
+                        sequence,
+                        min(FRAME_ACK_ATTEMPT_TIMEOUT_SEC, remaining),
+                    )
+                except Exception:
+                    self.planner.invalidate_posture()
+                    raise
+                if accepted or reason not in FRAME_RETRYABLE_REASONS \
+                        or retry_count >= FRAME_MAX_RETRIES:
+                    break
+                if time.monotonic() >= deadline:
+                    reason = "ACK_TIMEOUT"
+                    break
+                retry_count += 1
+                print(
+                    f"[Gait] 직렬 프레임 손상/ACK 유실 복구, "
+                    f"동일 프레임 재전송: seq={sequence}, reason={reason}, "
+                    f"retry={retry_count}/{FRAME_MAX_RETRIES}",
+                    flush=True,
+                )
+                try:
+                    if not send_angles(self.ser, angles, sequence):
+                        raise RuntimeError("보행 프레임 재직렬화에 실패했습니다.")
+                except Exception:
+                    self.planner.invalidate_posture()
+                    raise
             if not accepted:
                 self.planner.invalidate_posture()
                 raise RuntimeError(
@@ -698,11 +763,15 @@ class TripodGait:
         frame_period = max(GAIT_SPEED, max_delta / MAX_JOINT_SPEED_DEG_S)
         self.last_commands = commands
 
+        cancelled = False
         while time.monotonic() - hold_started_at < frame_period:
-            if stop_requested is not None and stop_requested():
-                return False
+            if not cancelled and stop_requested is not None and stop_requested():
+                # The current frame is already applied. Preserve its ACK hold
+                # before allowing STOP/direction-change frames onto the wire;
+                # cancelling the action must not accelerate serial/PWM pacing.
+                cancelled = True
             time.sleep(0.002)
-        return True
+        return not cancelled
 
     def _run_frames(self, frame_factory, frame_count: int,
                     stop_requested=None) -> bool:

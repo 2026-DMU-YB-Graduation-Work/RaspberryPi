@@ -1,21 +1,63 @@
 # Raspberry Pi runtime
 
-1. Raspberry Pi OS에서 `python3-picamera2`를 설치한다.
-2. 가상환경에서 `pip install -r requirements.txt`를 실행한다.
-3. `ares.env.example`을 `/etc/ares/ares.env`로 복사하고 실제 값을 넣은 뒤 파일 권한을 `600`으로 제한한다.
-4. Mosquitto CA 인증서와 로컬 YOLO 모델 파일을 배포한다. 모델은 실행 중 자동 다운로드하지 않는다.
-5. `python3 app.py`를 systemd 서비스로 실행한다.
+1. Raspberry Pi 4B 또는 Pi 5에 64-bit Raspberry Pi OS Bookworm을 설치하고 업데이트한다.
+2. `python3-picamera2`와 `python3-venv`를 apt로 설치하고 `rpicam-hello`로 카메라를 확인한다.
+3. `python3 -m venv --system-site-packages .venv`로 Picamera2가 보이는 가상환경을 만든 뒤 `.venv/bin/pip install -r requirements.txt`를 실행한다.
+4. `ares.env.example`을 `/etc/ares/ares.env`로 복사하고 실제 값을 넣은 뒤 파일 권한을 `600`으로 제한한다.
+5. Mosquitto CA 인증서와 로컬 YOLO 모델을 배포한다. 모델은 실행 중 자동 다운로드하지 않는다.
+6. `.venv/bin/python app.py`를 systemd 서비스로 실행한다.
+
+Pi에서 `ARES_ENABLE_YOLO=true`가 기본값이다. `ARES_YOLO_MODEL`은 실행 전에
+배포한 로컬 `.pt` 파일 또는 NCNN 모델 디렉터리여야 한다. 상대 경로는 `app.py`가 있는 디렉터리를 기준으로 한다.
+카메라는 OpenCV가 바로 처리할 수 있는 `RGB888`(배열의 실제 순서는 BGR)로 받는다.
+`ARES_CAMERA_WIDTH`/`HEIGHT`(기본 640×480), `ARES_YOLO_IMAGE_SIZE`(기본 320),
+`ARES_YOLO_CONFIDENCE`(기본 0.5), `ARES_YOLO_MAX_FPS`(기본 5),
+`ARES_VIDEO_JPEG_QUALITY`(기본 80)로 CPU·메모리·네트워크 부하를 조절한다. 모델 로드 실패 시 MQTT·하드웨어 제어는 계속 실행하지만
+`/video_feed`는 503을 반환한다. 추론 실패 시에도 원본 영상을 분석 영상으로
+대체하지 않고, `/health`의 `videoFresh`/`yoloError`에서 상태를 확인한다.
+Pi 4B의 실제 FPS와 온도·전원·보행 반응성은 실물 장치에서 확인해야 한다.
+
+### Raspberry Pi 5 전환
+
+현재 코드는 Pi 4B와 Pi 5에서 같은 Picamera2/libcamera API를 사용한다. Arduino Mega도
+GPIO UART가 아니라 USB `/dev/ttyACM0`로 연결하므로 Pi 5의 UART 배치 변경에 영향을 받지 않는다.
+`ARES_YOLO_MODEL`은 기존 `.pt` 파일과 ARM에서 더 빠른 NCNN 모델 디렉터리를 모두 허용한다.
+Pi 5에서는 먼저 기존 모델로 기능을 확인한 다음, 별도 장비 또는 Pi에서 모델을 NCNN으로 export하고
+생성된 디렉터리를 설정하는 방식을 권장한다. 모델 형식을 바꾼 뒤에는 기존 검증 영상으로
+confidence와 bbox가 같은 기준을 유지하는지 확인한다.
+
+Pi 5로 옮길 때는 다음 하드웨어 항목을 다시 확인한다.
+
+- Pi 5는 카메라 커넥터가 22핀이라 기존 Pi 4B용 15핀 카메라 케이블에는 15핀-22핀 케이블이 필요하다.
+- 64-bit Raspberry Pi OS Bookworm에서 `rpicam-hello`를 먼저 통과시킨다.
+- YOLO 연속 추론에는 안정적인 Pi 5 전원과 냉각을 사용하고 throttling 여부를 확인한다.
+- Arduino를 연결한 뒤 `/dev/ttyACM0`가 유지되는지 확인한다. 다른 USB ACM 장치가 함께 있으면
+  `/dev/serial/by-id/`의 고정 경로를 `ARES_SERIAL_PORT`에 사용하는 편이 안전하다.
+- `/health`의 `camera`, `videoFresh`, `yolo`, `arduino`, `mqtt`를 모두 확인한 뒤 실물 보행을 시작한다.
+
+Spring의 `ARES_VIDEO_ACCESS_KEY`를 Pi의 키와 동일하게 설정하고
+`ARES_VIDEO_ALLOWED_HOSTS`에 Pi 호스트/IP를 등록한다. 관리자 화면의 로봇 영상
+주소를 `http://<Pi-IP>:5000/video_feed`로 변경한다. React는 인증된
+`/api/video/{robotId}`만 호출한다. Jetson 탐지 서비스를 중지하여 같은 로봇의
+alert가 중복 발행되지 않게 한다. 환경 파일 예제와 코드 변경은 실행 중인 원격 Pi나
+Spring의 설정·DB에 자동 반영되지 않는다.
+
+운영용 Arduino `main.ino`는 유효한 EEPROM trim이 없으면
+`NACK:HELLO:CALIBRATION_REQUIRED`를 반환하며 서보 출력을 활성화하지 않는다.
+받침대에서 `Arduino/ARES/ARES.ino`의 보정 절차를 수행하고 `V`로 저장한 뒤 운영 펌웨어로
+전환한다. Pi는 이 거부 사유를 관제 화면에 전달한다. 저장된 trim만으로 PWM 범위·링크 길이·
+실제 관절 방향이 검증되는 것은 아니므로 실물 확인은 계속 필요하다.
 
 ### MQTT 접속 설정
 
-Pi·Jetson은 같은 브로커의 LAN 주소에 연결한다. 예제의 `Dogsign25.local`은 현재 로컬
+Pi는 브로커의 LAN 주소에 연결한다. 예제의 `Dogsign25.local`은 현재 로컬
 브로커 서버 인증서에 있는 이름이며, Pi에서 이 이름이 실제 브로커 LAN IP로 해석되어야 한다.
 백엔드의 `localhost`는 Mosquitto와 같은 PC에서 실행되는 경우를 뜻한다.
 루트 `env.example`은 파일 위치 안내이며 Pi 실행 설정으로 복사하지 않는다.
 Pi는 `ARES_ENV_FILE` 또는 `/etc/ares/ares.env`를 읽지만, 이미 설정된 프로세스 환경변수가 우선한다.
 주소·인증서·이름 해석 확인 방법은 [MQTT 설정 안내](../docs/mqtt-configuration.md)를 따른다.
 
-영상 엔드포인트는 Jetson이 보내는 `X-Ares-Video-Key` 헤더가 있어야 접근할 수 있다.
+Pi의 분석 영상 엔드포인트는 Spring이 보내는 `X-Ares-Video-Key` 헤더가 있어야 접근할 수 있다.
 MQTT TLS와 사용자 인증은 기본적으로 필수이며, 로봇별 topic ACL도 Mosquitto에서 설정해야 한다.
 
 권장 Mosquitto ACL은 backend와 robot 계정을 분리한다. robot username을 robotId와 같게
@@ -42,7 +84,12 @@ pattern write hexapod/%u/command-result
 
 명령은 `commandId`, `gait`, `issuedAt`을 사용한다. Pi는 유효 명령에 `RECEIVED`, 해당
 전환 정렬 후 첫 이동 frame의 Arduino ACK 확인에 `APPLIED`, NACK/timeout/하드웨어 오류에 `FAILED`를
-`hexapod/{robotId}/command-result`로 발행한다. 센서 `timestamp`는 Pi 측 측정 시각이다.
+`hexapod/{robotId}/command-result`로 발행한다. 센서 `timestamp`는 Pi 프레임 수신 시각이다.
+온습도 `dht11.sampleAgeMs`는 Arduino가 프레임을 만들 때 마지막 유효 읽기의 나이다.
+Pi는 0~5000ms 정수와 유효한 온습도 쌍을 전달하며 잘못된 나이·만료·비정상 값은 null로 처리한다.
+구형 펌웨어의 나이 누락은 0으로 바꾸지 않는다. 백엔드는 수신 시각에서 나이를 빼서
+온습도 기준 시각을 구하고, 탐지 이전 5초를 넘거나 시각을 모르면 환경점수를 평가 대기로 둔다.
+이 계산은 직렬 전송 지연을 제거하지 않는 추정치다. 상세 계약은 [프로토콜 문서](../docs/protocol.md)를 따른다.
 실제 ARES의 전방은 카메라 장착면이다. 기존 Antdroid 플래너 좌표에서 이 방향은 `-1.0`이므로
 `WALK`는 `CAMERA_FORWARD_DIRECTION=-1.0`, `BACKWARD`는 반대인 `1.0`을 사용한다.
 다리 이름과 Arduino 채널 순서는 기존 배선 호환성을 위해 변경하지 않는다.
@@ -63,6 +110,29 @@ Ripple은 2개, Wave는 1개 다리를 한번에 들며 각각 3개, 4개, 5개
 SAFE의 2.88초보다 2배 빠르지만, 반드시 받침대 위 시험 후 적용한다.
 Pi의 프레임 전송기와 Arduino `main.ino`는 모두 관절당 240°/s 상한을 계속
 적용한다.
+STOP이나 방향 전환이 ACK 대기 직후 들어와도 이미 적용한 프레임의 hold 시간은
+끝까지 유지한다. 이후 기존 동작을 취소하고 착지·중립 정렬로 넘어가며, 명령 변경으로
+연속 프레임 사이 간격이 0이 되지 않는다. 이 시간은 SAFE 최소 80 ms, NORMAL 최소
+60 ms이며 관절 이동량에 따른 속도 제한이 더 길면 그 시간을 따른다.
+
+Pi 직렬 연결은 pySerial의 POSIX `exclusive` 잠금을 요청한다. 같은 잠금을 사용하는
+앱의 중복 연결은 거부하지만 이를 사용하지 않는 시리얼 모니터까지 차단하는 것은 아니다.
+`BAD_SHAPE`, 깨진 `IMU:` JSON 등이 발생하면 몸체를 지지하고 이동을 중단한 뒤
+`fuser -v /dev/ttyACM0`으로 포트 점유를 확인한다. `app.py`, `gait.py`, Arduino 시리얼
+모니터를 동시에 실행하지 않는다. 정상 형식으로 전송된 프레임도 배선·전원·USB 또는
+센서 읽기와 UART 수신의 충돌로 손상될 수 있다. 각 프레임은 `crc` FNV-1a 32비트
+체크섬을 포함하며 Arduino가 PWM 적용 전에 검증한다. ACK 유실이나 `BAD_SHAPE`,
+`ANGLE_RANGE`, `CHECKSUM`으로 확인된 전송 손상에는 같은 `seq`와 동일한 프레임을
+0.2초 간격으로 최대 4회 재전송한다. Arduino는 정확히 일치하는 마지막 수락 프레임에
+PWM을 다시 쓰거나 watchdog 시간을 연장하지 않고 ACK만 재응답한다. 다른 내용으로
+같은 `seq`를 재사용하면 `SEQUENCE_REUSE`로 거부한다. 최초 전송부터 재응답 대기까지
+0.95초를 넘기거나 네 번의 재전송도 실패하면 기존처럼 연결 해제와 하드웨어 잠금으로 종료한다.
+`ARES_SERIAL_DEBUG=true`는 전송 원문 확인용이며 받침대 위 시험에서만 사용한다.
+프레임 ACK 제한은 기본 0.75초이며 `ARES_FRAME_ACK_TIMEOUT_SEC`로 0.25~0.90초 범위에서만
+설정할 수 있다. Mega의 1초 motion watchdog보다 짧게 유지하고 재전송의 전체 제한도
+최초 전송 기준 0.95초로 둔다. Pi 4B에서 카메라·MQTT와 UART telemetry가 겹칠 때 발생하는 짧은
+스케줄링 지연은 허용하지만 NACK, 연결 세대 변경 또는 0.90초를 넘긴 무응답은 즉시
+실패로 처리한다.
 
 모든 지지발에 동일한 평행이동 또는 몸체 중심 원호 회전을 적용한다. 초기 자세에서
 지지발 하나가 보폭 경계에 닿으면 해당 지지 그룹 전체의 이동량을 줄인다.
@@ -128,8 +198,8 @@ MQTT disconnect, gait ACK timeout 또는 현재 serial/control transport 장애�
 보호된 `/health`는 camera, video worker, Arduino, MQTT command subscription과 최근
 outbound `PUBACK` 확인이 모두 준비된 경우에만 `status: ok`를 반환한다. 최초 연결은 status
 발행의 PUBACK가 확인되기 전까지 degraded다. 하나라도 준비되지 않으면 HTTP 응답 자체는
-200을 유지하되 `status: degraded`와 각 boolean(`camera`, `videoWorker`, `arduino`,
-`mqtt`, `mqttPublishConfirmed`)으로 원인을 제공한다. timeout, queue full, 제출 오류 또는
+200을 유지하되 `status: degraded`와 각 상태(`camera`, `videoWorker`, `videoFresh`,
+`yolo`, `yoloError`, `arduino`, `mqtt`, `mqttPublishConfirmed`)로 원인을 제공한다. timeout, queue full, 제출 오류 또는
 disconnect는 `mqttPublishConfirmed`를 false로 만들고 다음 정상 PUBACK가 true로 복구한다.
 
 운영 검증에서는 올바른 계정의 command subscribe와 sensor/status/result publish, 다른

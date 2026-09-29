@@ -7,6 +7,8 @@ import tempfile
 import threading
 import types
 import unittest
+
+import numpy as np
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -1124,7 +1126,7 @@ class PersonAlertPubAckTest(unittest.TestCase):
         stream = RUNTIME.VideoStream()
         completion = {}
 
-        def submit(_confidence, callback):
+        def submit(_confidence, callback, **_kwargs):
             completion["callback"] = callback
             return True
 
@@ -1143,6 +1145,18 @@ class PersonAlertPubAckTest(unittest.TestCase):
         self.assertTrue(stream.person_present)
         self.assertEqual(101.0, stream.last_alert_success_at)
 
+    def test_cooldown_keeps_no_stale_detection_until_an_attempt_is_allowed(self):
+        stream = RUNTIME.VideoStream()
+        stream.last_alert_success_at = 100.0
+        with patch.object(RUNTIME, "publish_person_alert") as publish:
+            with patch.object(RUNTIME.time, "monotonic", return_value=120.0):
+                stream._update_person_detection(0.8, {"timestamp": 1000})
+            self.assertIsNone(stream.person_event)
+            with patch.object(RUNTIME.time, "monotonic", return_value=160.0):
+                stream._update_person_detection(0.9, {"timestamp": 2000})
+        self.assertEqual(2000, stream.person_event["timestamp"])
+        publish.assert_called_once()
+
     def test_submission_failure_clears_pending_without_false_success(self):
         stream = RUNTIME.VideoStream()
 
@@ -1158,9 +1172,11 @@ class PersonAlertPubAckTest(unittest.TestCase):
     def test_timeout_uses_retry_delay_not_success_cooldown(self):
         stream = RUNTIME.VideoStream()
         completions = []
+        event_ids = []
 
-        def submit(_confidence, callback):
+        def submit(_confidence, callback, **kwargs):
             completions.append(callback)
+            event_ids.append(kwargs["detection"]["eventId"])
             return True
 
         with patch.object(RUNTIME, "publish_person_alert", side_effect=submit):
@@ -1174,10 +1190,153 @@ class PersonAlertPubAckTest(unittest.TestCase):
                 stream._update_person_detection(0.9)
 
         self.assertEqual(2, len(completions))
+        self.assertEqual(1, len(set(event_ids)))
         self.assertEqual(float("-inf"), stream.last_alert_success_at)
 
 
+class PiYoloModelPathTest(unittest.TestCase):
+    def test_accepts_ncnn_model_directory_for_pi5(self):
+        with tempfile.TemporaryDirectory() as directory:
+            model_directory = Path(directory) / "yolov8n_ncnn_model"
+            model_directory.mkdir()
+            self.assertEqual(
+                model_directory,
+                RUNTIME.resolve_yolo_model_path(model_directory),
+            )
+
+    def test_rejects_missing_model_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            missing = Path(directory) / "missing.pt"
+            with self.assertRaises(FileNotFoundError):
+                RUNTIME.resolve_yolo_model_path(missing)
+
+
+class PiYoloFrameTest(unittest.TestCase):
+    def test_camera_requests_opencv_bgr_layout_and_configured_resolution(self):
+        stream = RUNTIME.VideoStream()
+        camera = Mock()
+        camera.create_video_configuration.return_value = {"configured": True}
+        with patch.object(RUNTIME, "Picamera2", return_value=camera):
+            stream._open_camera()
+        camera.create_video_configuration.assert_called_once_with(main={
+            "size": (RUNTIME.CAMERA_WIDTH, RUNTIME.CAMERA_HEIGHT),
+            "format": "RGB888",
+        })
+        camera.configure.assert_called_once_with({"configured": True})
+        camera.start.assert_called_once_with()
+        self.assertTrue(stream.camera_ready)
+
+    def test_local_inference_produces_annotated_jpeg_and_matching_detection(self):
+        stream = RUNTIME.VideoStream()
+        stream.running = True
+        stream.yolo_enabled = True
+        frame = np.zeros((480, 640, 3), dtype=np.uint8)
+        frame[0, 0] = [10, 20, 30]
+        stream.camera = Mock()
+        stream.camera.capture_array.return_value = frame
+        boxes = Mock()
+        boxes.cls.tolist.return_value = [0, 2]
+        boxes.conf.tolist.return_value = [0.91, 0.99]
+        boxes.xyxy.tolist.return_value = [[10, 20, 110, 220], [0, 0, 5, 5]]
+        result = Mock(boxes=boxes)
+        annotated = np.full_like(frame, 7)
+        result.plot.return_value = annotated
+        inference = Mock(return_value=[result])
+        encoded = Mock()
+        encoded.tobytes.return_value = b"annotated-jpeg"
+        seen = []
+
+        def record(confidence, detection):
+            seen.append((confidence, detection))
+            stream.running = False
+
+        with patch.object(RUNTIME, "model", inference), \
+                patch.object(RUNTIME.cv2, "imencode", return_value=(True, encoded)) as jpeg, \
+                patch.object(stream, "_update_person_detection", side_effect=record):
+            stream._capture_loop()
+
+        self.assertEqual(b"annotated-jpeg", stream.latest_frame)
+        self.assertTrue(np.array_equal(frame, inference.call_args.args[0]))
+        self.assertTrue(np.array_equal(annotated, jpeg.call_args.args[1]))
+        self.assertEqual(RUNTIME.JPEG_QUALITY, jpeg.call_args.args[2][1])
+        self.assertEqual(0.91, seen[0][0])
+        self.assertEqual(640, seen[0][1]["frameWidth"])
+        self.assertEqual(
+            {"x": 10.0, "y": 20.0, "width": 100.0, "height": 200.0},
+            seen[0][1]["boundingBox"],
+        )
+        self.assertEqual(320, inference.call_args.kwargs["imgsz"])
+        self.assertEqual([0], inference.call_args.kwargs["classes"])
+
+    def test_inference_failure_does_not_publish_raw_frame(self):
+        stream = RUNTIME.VideoStream()
+        stream.running = True
+        stream.yolo_enabled = True
+        stream.camera = Mock()
+        stream.camera.capture_array.return_value = np.zeros((480, 640, 3), dtype=np.uint8)
+        stream.latest_frame = b"old-frame"
+        stream.last_frame_at = time.monotonic()
+        with patch.object(RUNTIME, "model", Mock(side_effect=RuntimeError("inference failed"))), \
+                patch.object(RUNTIME.time, "sleep", side_effect=lambda _delay: setattr(stream, "running", False)):
+            stream._capture_loop()
+        self.assertIsNone(stream.latest_frame)
+        self.assertIsNone(stream.last_frame_at)
+        self.assertIn("inference failed", stream.yolo_error)
+
+
+class PiYoloAlertContractTest(unittest.TestCase):
+    def test_person_alert_keeps_frame_metadata_for_backend_and_frontend(self):
+        detection = {
+            "timestamp": 1_790_000_000_123,
+            "position": {"posX": 3.0, "posY": 4.0, "heading": 180.0},
+            "frameWidth": 640,
+            "frameHeight": 480,
+            "boundingBox": {"x": 12.5, "y": 20.0, "width": 50.0, "height": 100.0},
+        }
+        motion = Mock()
+        motion.position_snapshot.return_value = {
+            "posX": 1.0, "posY": 2.0, "heading": 90.0,
+        }
+        with patch.object(RUNTIME, "robot_motion", motion), \
+                patch.object(RUNTIME, "_publish_qos1", return_value=True) as publish:
+            self.assertTrue(RUNTIME.publish_person_alert(
+                0.87654, detection=detection))
+
+        topic, body = publish.call_args.args
+        payload = json.loads(body)
+        self.assertEqual(RUNTIME.MQTT_TOPIC_ALERT, topic)
+        self.assertEqual(detection["timestamp"], payload["timestamp"])
+        self.assertEqual("person", payload["objectType"])
+        self.assertEqual(0.8765, payload["detectionConfidence"])
+        self.assertEqual(detection["boundingBox"], payload["boundingBox"])
+        self.assertEqual(640, payload["frameWidth"])
+        self.assertEqual(480, payload["frameHeight"])
+        self.assertEqual("DEAD_RECKONING", payload["locationSource"])
+        self.assertEqual(3.0, payload["posX"])
+        motion.position_snapshot.assert_not_called()
+        self.assertEqual(
+            detection["timestamp"],
+            int(RUNTIME.datetime.fromisoformat(payload["detectedAt"]).timestamp() * 1000),
+        )
+        self.assertTrue(payload["eventId"].startswith(RUNTIME.ROBOT_ID + ":"))
+
+    def test_missing_model_rejects_video_without_disabling_control_service(self):
+        with patch.object(RUNTIME, "ENABLE_YOLO", True), \
+                patch.object(RUNTIME, "model", None):
+            response = RUNTIME.app.test_client().get(
+                "/video_feed",
+                headers={"X-Ares-Video-Key": RUNTIME.VIDEO_ACCESS_KEY},
+            )
+        self.assertEqual(503, response.status_code)
+
+
 class HealthEndpointTest(unittest.TestCase):
+    def setUp(self):
+        RUNTIME.video_stream.last_frame_at = time.monotonic()
+
+    def tearDown(self):
+        RUNTIME.video_stream.last_frame_at = None
+
     def get_health(self):
         return RUNTIME.app.test_client().get(
             "/health",
@@ -1215,6 +1374,23 @@ class HealthEndpointTest(unittest.TestCase):
         self.assertEqual("degraded", response.json["status"])
         self.assertFalse(response.json["mqtt"])
         self.assertFalse(response.json["mqttPublishConfirmed"])
+
+    def test_stale_video_degrades_health_even_when_hardware_and_mqtt_are_ready(self):
+        motion = Mock()
+        motion.is_hardware_ready.return_value = True
+        RUNTIME.mqtt_connected.set()
+        RUNTIME.mqtt_publish_confirmed.set()
+        try:
+            with patch.object(RUNTIME, "robot_motion", motion), \
+                    patch.object(RUNTIME.video_stream, "camera_ready", True), \
+                    patch.object(RUNTIME.video_stream, "running", True), \
+                    patch.object(RUNTIME.video_stream, "last_frame_at", time.monotonic() - 6):
+                response = self.get_health()
+        finally:
+            RUNTIME.mqtt_connected.clear()
+            RUNTIME.mqtt_publish_confirmed.clear()
+        self.assertEqual("degraded", response.json["status"])
+        self.assertFalse(response.json["videoFresh"])
 
     def test_health_authentication_is_unchanged(self):
         response = RUNTIME.app.test_client().get("/health")
@@ -1964,7 +2140,8 @@ class ArduinoImuFirmwareContractTest(unittest.TestCase):
         self.assertIn("DHT_ACK_WINDOW_MAX_MS", service)
         self.assertRegex(
             self.source,
-            r"dhtAfterAcceptedFrame\s*=\s*accepted\s*&&\s*responseQueued",
+            r"dhtAfterAcceptedFrame\s*=\s*accepted\s*&&\s*"
+            r"!replayedAcceptedFrame\s*&&\s*responseQueued",
         )
         self.assertIn(
             "if (Serial.available() > 0) dhtAfterAcceptedFrame = false;",
