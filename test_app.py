@@ -1195,6 +1195,27 @@ class PersonAlertPubAckTest(unittest.TestCase):
 
 
 class PiYoloModelPathTest(unittest.TestCase):
+    def test_hailo_loader_does_not_fall_back_to_ultralytics(self):
+        module = types.ModuleType("hailo_detector")
+        module.HailoDetector = Mock(side_effect=RuntimeError("Hailo library unavailable"))
+        cpu = types.ModuleType("ultralytics")
+        cpu.YOLO = Mock()
+        with patch.dict(sys.modules, {"hailo_detector": module, "ultralytics": cpu}), \
+                patch.object(RUNTIME, "YOLO_BACKEND", "hailo"), \
+                patch.object(RUNTIME, "YOLO_IMAGE_SIZE", 640), \
+                patch.object(RUNTIME, "resolve_yolo_model_path", return_value=Path("test.hef")):
+            with self.assertRaisesRegex(RuntimeError, "Hailo library unavailable"):
+                RUNTIME.load_yolo_model()
+        module.HailoDetector.assert_called_once_with(Path("test.hef"))
+        cpu.YOLO.assert_not_called()
+
+    def test_hailo_rejects_incorrect_image_size(self):
+        with patch.object(RUNTIME, "YOLO_BACKEND", "hailo"), \
+                patch.object(RUNTIME, "YOLO_IMAGE_SIZE", 320), \
+                patch.object(RUNTIME, "resolve_yolo_model_path", return_value=Path("test.hef")):
+            with self.assertRaisesRegex(ValueError, "IMAGE_SIZE=640"):
+                RUNTIME.load_yolo_model()
+
     def test_accepts_ncnn_model_directory_for_pi5(self):
         with tempfile.TemporaryDirectory() as directory:
             model_directory = Path(directory) / "yolov8n_ncnn_model"
@@ -1225,6 +1246,21 @@ class PiYoloFrameTest(unittest.TestCase):
         camera.configure.assert_called_once_with({"configured": True})
         camera.start.assert_called_once_with()
         self.assertTrue(stream.camera_ready)
+
+    def test_opencv_backend_opens_and_releases_usb_camera(self):
+        stream = RUNTIME.VideoStream()
+        camera = Mock()
+        camera.isOpened.return_value = True
+        with patch.object(RUNTIME, "CAMERA_BACKEND", "opencv"), \
+                patch.object(RUNTIME, "CAMERA_DEVICE", "/dev/video7"), \
+                patch.object(RUNTIME.cv2, "VideoCapture", return_value=camera):
+            stream._open_camera()
+            RUNTIME.cv2.VideoCapture.assert_called_once_with(
+                "/dev/video7", RUNTIME.cv2.CAP_V4L2)
+            self.assertTrue(stream.camera_ready)
+            stream._close_camera()
+        camera.release.assert_called_once_with()
+        self.assertFalse(stream.camera_ready)
 
     def test_local_inference_produces_annotated_jpeg_and_matching_detection(self):
         stream = RUNTIME.VideoStream()
@@ -1328,6 +1364,78 @@ class PiYoloAlertContractTest(unittest.TestCase):
                 headers={"X-Ares-Video-Key": RUNTIME.VIDEO_ACCESS_KEY},
             )
         self.assertEqual(503, response.status_code)
+
+
+class PiHailoFrameTest(unittest.TestCase):
+    def test_hailo_annotation_and_alert_keep_original_frame_metadata(self):
+        stream = RUNTIME.VideoStream()
+        stream.running = stream.yolo_enabled = True
+        camera = Mock()
+        stream.camera = camera
+        camera.capture_array.return_value = np.zeros((480, 640, 3), dtype=np.uint8)
+        annotated = np.ones((480, 640, 3), dtype=np.uint8)
+        detector = Mock()
+        detector.infer.return_value = (annotated, [(20, 30, 80, 160, .8), (160, 120, 480, 360, .95)])
+        encoded = Mock()
+        encoded.tobytes.return_value = b'hailo-annotated'
+        motion = Mock()
+        position = {'posX': 1.0, 'posY': 2.0, 'heading': 90.0}
+        motion.position_snapshot.return_value = position
+
+        def stop_after_detection(*args, **kwargs):
+            stream.running = False
+
+        with patch.object(RUNTIME, 'YOLO_BACKEND', 'hailo'), \
+                patch.object(RUNTIME, 'model', detector), \
+                patch.object(RUNTIME, 'robot_motion', motion), \
+                patch.object(RUNTIME.cv2, 'imencode', return_value=(True, encoded)) as jpeg, \
+                patch.object(stream, '_update_person_detection', side_effect=stop_after_detection) as alert:
+            stream._capture_loop()
+        detector.assert_not_called()  # No Ultralytics-style model(frame, device='cpu') call.
+        detector.infer.assert_called_once()
+        detector.close.assert_called_once()
+        self.assertIs(annotated, jpeg.call_args.args[1])
+        self.assertEqual(b'hailo-annotated', stream.latest_frame)
+        self.assertIsNotNone(stream.yolo_inference_ms)
+        self.assertIsNone(stream.yolo_error)
+        self.assertEqual(.95, alert.call_args.args[0])
+        detection = alert.call_args.kwargs['detection']
+        self.assertEqual(position, detection['position'])
+        self.assertEqual((640, 480), (detection['frameWidth'], detection['frameHeight']))
+        self.assertEqual({'x': 160.0, 'y': 120.0, 'width': 320.0, 'height': 240.0}, detection['boundingBox'])
+        self.assertIsInstance(detection['timestamp'], int)
+
+    def test_hailo_failure_clears_video_and_health_without_cpu_or_alert(self):
+        stream = RUNTIME.VideoStream()
+        stream.running = stream.yolo_enabled = True
+        stream.camera = Mock()
+        stream.camera.capture_array.return_value = np.zeros((480, 640, 3), dtype=np.uint8)
+        stream.latest_frame = b'old-frame'
+        stream.last_frame_at = time.monotonic()
+        stream.yolo_inference_ms = 12.0
+        detector = Mock()
+        detector.infer.side_effect = RuntimeError('Hailo timeout')
+        with patch.object(RUNTIME, 'YOLO_BACKEND', 'hailo'), \
+                patch.object(RUNTIME, 'ENABLE_YOLO', True), \
+                patch.object(RUNTIME, 'model', detector), \
+                patch.object(RUNTIME, 'video_stream', stream), \
+                patch.object(RUNTIME.cv2, 'imencode') as jpeg, \
+                patch.object(stream, '_update_person_detection') as alert, \
+                patch.object(RUNTIME.time, 'sleep', side_effect=lambda _: setattr(stream, 'running', False)):
+            stream._capture_loop()
+            response = RUNTIME.app.test_client().get('/health', headers={
+                'X-Ares-Video-Key': RUNTIME.VIDEO_ACCESS_KEY})
+        self.assertIsNone(stream.latest_frame)
+        self.assertIsNone(stream.last_frame_at)
+        self.assertIsNone(stream.yolo_inference_ms)
+        self.assertEqual('Hailo timeout', stream.yolo_error)
+        self.assertEqual('hailo', response.json['yoloBackend'])
+        self.assertFalse(response.json['videoFresh'])
+        self.assertEqual('degraded', response.json['status'])
+        alert.assert_not_called()
+        jpeg.assert_not_called()
+        detector.assert_not_called()
+        detector.close.assert_called_once()
 
 
 class HealthEndpointTest(unittest.TestCase):

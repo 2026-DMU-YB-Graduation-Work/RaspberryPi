@@ -7,9 +7,14 @@
 5. Mosquitto CA 인증서와 로컬 YOLO 모델을 배포한다. 모델은 실행 중 자동 다운로드하지 않는다.
 6. `.venv/bin/python app.py`를 systemd 서비스로 실행한다.
 
-Pi에서 `ARES_ENABLE_YOLO=true`가 기본값이다. `ARES_YOLO_MODEL`은 실행 전에
-배포한 로컬 `.pt` 파일 또는 NCNN 모델 디렉터리여야 한다. 상대 경로는 `app.py`가 있는 디렉터리를 기준으로 한다.
+Pi에서 `ARES_ENABLE_YOLO=true`가 기본값이다. `ARES_YOLO_BACKEND=ultralytics`(기본값)는
+로컬 `.pt` 파일 또는 NCNN 모델 디렉터리를, `hailo`는 Hailo-8용 COCO YOLOv8 `.hef`를
+`ARES_YOLO_MODEL`로 사용한다. 상대 경로는 `app.py`가 있는 디렉터리를 기준으로 한다.
 카메라는 OpenCV가 바로 처리할 수 있는 `RGB888`(배열의 실제 순서는 BGR)로 받는다.
+For a USB UVC webcam, set `ARES_CAMERA_BACKEND=opencv`,
+`ARES_CAMERA_DEVICE=/dev/video0`, and `ARES_CAMERA_FPS=30`. The OpenCV
+backend requests MJPG to reduce USB bandwidth and CPU overhead.
+
 `ARES_CAMERA_WIDTH`/`HEIGHT`(기본 640×480), `ARES_YOLO_IMAGE_SIZE`(기본 320),
 `ARES_YOLO_CONFIDENCE`(기본 0.5), `ARES_YOLO_MAX_FPS`(기본 5),
 `ARES_VIDEO_JPEG_QUALITY`(기본 80)로 CPU·메모리·네트워크 부하를 조절한다. 모델 로드 실패 시 MQTT·하드웨어 제어는 계속 실행하지만
@@ -19,12 +24,84 @@ Pi 4B의 실제 FPS와 온도·전원·보행 반응성은 실물 장치에서 �
 
 ### Raspberry Pi 5 전환
 
+#### Hailo-8 카메라 독립 시험
+
+현장 확인 환경은 Pi 5, Debian 13 Trixie aarch64, Hailo-8, HailoRT/드라이버/펌웨어
+4.23.0이다. `hailortcli run`의 시험 입력 추론과 `.venv`의 `hailo_platform` import까지
+확인되었다. 2026-10-14 현장 시험에서 카메라 198프레임 중 160프레임에서 사람을 탐지했고,
+최고 confidence 0.95, HailoRT 호출 약 11~13ms였다. 시험의 약 9.9 FPS는 10 FPS 제한을
+포함한 값이며 운영 웹 영상·동시 보행 성능은 별도 확인한다.
+
+`hailo_camera_smoke.py`는 `/usr/share/hailo-models/yolov8s_h8.hef`의 RGB UINT8
+640×640 입력과 COCO 80클래스 NMS 출력을 대상으로 한다. OpenCV BGR 프레임을
+중앙 letterbox/RGB로 변환하고, person(class 0) 박스를 원본 영상 좌표로 복원한다.
+Arduino·MQTT·운영 `app.py`를 import하지 않는 독립 진단이다. 로봇 정지 완료를 확인한 후
+카메라를 점유한 `app.py`를 종료하고 실행한다. SSH에서도 화면 창 없이 동작한다.
+공통 변환을 사용하는 `hailo_detector.py`도 같은 디렉터리에 배포한다.
+
+```bash
+.venv/bin/python hailo_camera_smoke.py --camera /dev/video0 --seconds 20
+```
+
+실행마다 새 `hailo-smoke-<시각>` 디렉터리에 `latest.jpg`와 탐지가 있을 때만
+`best-person.jpg`를 저장한다. `--output`으로 지정한 디렉터리도 새 경로여야 한다.
+`--confidence` 기본값은 0.5이고 HEF 자체 임계값 때문에 최솟값은 0.2다.
+사람 0건은 추론 실패와 다르게 보고한다. 카메라/NPU/출력 형식/저장 오류는 실패로 종료한다.
+시험은 최대 약 10 FPS로 제한하며 `infer_ms`는 HailoRT 호출 시간,
+`loop_fps`는 캡처·전처리·추론 등을 포함한 시험 루프 속도다.
+
+로컬 좌표/출력 검증: `python3 -m unittest discover -s RaspberryPi -p 'test_hailo_camera_smoke.py'`
+(저장소 루트에서 실행, Hailo 장치 불필요).
+API 형식은 [HailoRT 4.23 소스](https://github.com/hailo-ai/hailort/blob/v4.23.0/hailort/libhailort/bindings/python/platform/hailo_platform/pyhailort/pyhailort.py)를 따른다.
+이 시험만으로 운영 앱이 Hailo를 사용하는 것은 아니다. 다음 환경 설정을 적용해야 한다.
+
+#### Hailo-8 운영 앱 연결
+
+`app.py`와 `hailo_detector.py`를 함께 Pi에 배포하고 `local.env`의 기존 항목을 수정한다
+(중복 항목을 뒤에 추가하지 않는다). 카메라와 MQTT/TLS 설정은 기존 값을 사용한다.
+
+```dotenv
+ARES_ENABLE_YOLO=true
+ARES_YOLO_BACKEND=hailo
+ARES_YOLO_MODEL=/usr/share/hailo-models/yolov8s_h8.hef
+ARES_YOLO_IMAGE_SIZE=640
+ARES_YOLO_CONFIDENCE=0.5
+ARES_YOLO_MAX_FPS=10
+```
+
+```bash
+ARES_ENV_FILE="$PWD/local.env" .venv/bin/python app.py
+```
+
+시작 로그 `YOLO model ready: backend=hailo`는 모델 형식 확인,
+`YOLO first frame: backend=hailo`는 첫 추론/JPEG 생성 성공을 뜻한다.
+`/health`의 `yoloBackend=hailo`, `videoFresh=true`, `yoloError=null`과 웹의 사람 박스를
+함께 확인한다. `yoloInferenceMs`는 전처리·HailoRT 호출·박스 그리기를 포함한 마지막 처리
+시간이며 시험 스크립트의 `infer_ms`와 범위가 다르다. 실패 시 null로 초기화한다.
+HEF 모델의 RGB UINT8 NHWC 640×640, COCO 80클래스 NMS-by-class 형식을 검사한다.
+라벨 순서는 HEF만으로 검증할 수 없으므로 배포된 COCO `yolov8s_h8.hef`를 사용한다.
+추론 stream timeout은 2초이며, 실패한 장치 자원은 해제한 뒤 다음 worker 재시도에서 연다.
+Hailo 실패 시 CPU 또는 원본 영상으로 자동 전환하지 않는다.
+
+브로커 ACL에서 **Pi 로그인 계정**에 `hexapod/robot-01/alert` 쓰기 권한이 필요하다.
+기존 배포 ACL에 이 권한이 Jetson 계정에만 있다면 아래 줄을 `user robot-01` 영역에 추가하고
+Mosquitto 설정을 reload한다. Pi의 robotId가 다르면 topic도 그 값에 맞춘다.
+
+```text
+topic write hexapod/robot-01/alert
+```
+
+alert의 캡처 시각·프레임 좌표·confidence·위치 추정·eventId·QoS·cooldown 계약은 기존과 같다.
+화면의 모든 사람에게 박스를 그리지만 alert에는 최고 confidence의 한 박스를 사용한다.
+백엔드·프론트엔드의 기존 영상 URL과 DTO를 변경할 필요는 없다.
+운영 앱의 NPU 자원 생성·해제와 실패 처리는 호스트 테스트로 확인했으며,
+실물 웹 영상·alert 수신·동시 보행의 최종 확인은 배포 후 수행한다.
+
 현재 코드는 Pi 4B와 Pi 5에서 같은 Picamera2/libcamera API를 사용한다. Arduino Mega도
 GPIO UART가 아니라 USB `/dev/ttyACM0`로 연결하므로 Pi 5의 UART 배치 변경에 영향을 받지 않는다.
-`ARES_YOLO_MODEL`은 기존 `.pt` 파일과 ARM에서 더 빠른 NCNN 모델 디렉터리를 모두 허용한다.
-Pi 5에서는 먼저 기존 모델로 기능을 확인한 다음, 별도 장비 또는 Pi에서 모델을 NCNN으로 export하고
-생성된 디렉터리를 설정하는 방식을 권장한다. 모델 형식을 바꾼 뒤에는 기존 검증 영상으로
-confidence와 bbox가 같은 기준을 유지하는지 확인한다.
+Ultralytics 경로의 `ARES_YOLO_MODEL`은 기존 `.pt` 파일과 NCNN 모델 디렉터리를 허용한다.
+Hailo-8을 사용하는 Pi 5에서는 위 HEF 설정을 사용한다. 모델 형식을 바꾼 뒤에는
+기존 검증 영상으로 confidence와 bbox가 같은 기준을 유지하는지 확인한다.
 
 Pi 5로 옮길 때는 다음 하드웨어 항목을 다시 확인한다.
 

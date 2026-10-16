@@ -13,7 +13,8 @@ from collections import OrderedDict
 from pathlib import Path
 import paho.mqtt.client as mqtt
 from flask import Flask, Response, abort, request
-from picamera2 import Picamera2
+
+Picamera2 = None
 
 
 def load_local_env():
@@ -92,14 +93,24 @@ NOMINAL_SPEED_MPS = max(0.0, float(os.getenv("ARES_NOMINAL_SPEED_MPS", "0.08")))
 NOMINAL_TURN_RATE_DPS = max(0.0, float(os.getenv("ARES_NOMINAL_TURN_RATE_DPS", "20")))
 
 ENABLE_YOLO = os.getenv("ARES_ENABLE_YOLO", "true").lower() in ("1", "true", "yes")
+YOLO_BACKEND = os.getenv("ARES_YOLO_BACKEND", "ultralytics").strip().lower()
+if YOLO_BACKEND not in {"ultralytics", "hailo"}:
+    raise RuntimeError("ARES_YOLO_BACKEND must be ultralytics or hailo")
+CAMERA_BACKEND = os.getenv("ARES_CAMERA_BACKEND", "picamera2").strip().lower()
+if CAMERA_BACKEND not in {"picamera2", "opencv"}:
+    raise RuntimeError("ARES_CAMERA_BACKEND must be picamera2 or opencv")
+CAMERA_DEVICE = os.getenv("ARES_CAMERA_DEVICE", "/dev/video0").strip()
+CAMERA_FPS = float(os.getenv("ARES_CAMERA_FPS", "30"))
 CAMERA_WIDTH = int(os.getenv("ARES_CAMERA_WIDTH", "640"))
 CAMERA_HEIGHT = int(os.getenv("ARES_CAMERA_HEIGHT", "480"))
-YOLO_IMAGE_SIZE = int(os.getenv("ARES_YOLO_IMAGE_SIZE", "320"))
+YOLO_IMAGE_SIZE = int(os.getenv("ARES_YOLO_IMAGE_SIZE", "640" if YOLO_BACKEND == "hailo" else "320"))
 YOLO_CONFIDENCE = float(os.getenv("ARES_YOLO_CONFIDENCE", "0.5"))
 YOLO_MAX_FPS = float(os.getenv("ARES_YOLO_MAX_FPS", "5"))
 JPEG_QUALITY = int(os.getenv("ARES_VIDEO_JPEG_QUALITY", "80"))
 if not 160 <= CAMERA_WIDTH <= 3840 or not 120 <= CAMERA_HEIGHT <= 2160:
     raise RuntimeError("카메라 해상도는 너비 160~3840, 높이 120~2160이어야 합니다.")
+if not 0 < CAMERA_FPS <= 120:
+    raise RuntimeError("ARES_CAMERA_FPS must be greater than 0 and at most 120")
 if not 160 <= YOLO_IMAGE_SIZE <= 1280 or YOLO_IMAGE_SIZE % 32:
     raise RuntimeError("ARES_YOLO_IMAGE_SIZE는 160~1280의 32배수여야 합니다.")
 if not 0 < YOLO_CONFIDENCE <= 1 or not 0 < YOLO_MAX_FPS <= 30:
@@ -119,12 +130,25 @@ def resolve_yolo_model_path(value):
     return path
 
 
+def load_yolo_model():
+    default_path = ("/usr/share/hailo-models/yolov8s_h8.hef"
+                    if YOLO_BACKEND == "hailo" else "yolov8n.pt")
+    model_path = resolve_yolo_model_path(os.getenv("ARES_YOLO_MODEL", default_path))
+    if YOLO_BACKEND == "hailo":
+        if YOLO_IMAGE_SIZE != 640 or YOLO_CONFIDENCE < 0.2:
+            raise ValueError("Hailo YOLO requires ARES_YOLO_IMAGE_SIZE=640 and confidence >= 0.2")
+        from hailo_detector import HailoDetector
+        loaded_model = HailoDetector(model_path)
+    else:
+        from ultralytics import YOLO
+        loaded_model = YOLO(str(model_path))
+    print(f"[Video] YOLO model ready: backend={YOLO_BACKEND} model={model_path}", flush=True)
+    return loaded_model
+
+
 if ENABLE_YOLO:
     try:
-        model_path = resolve_yolo_model_path(
-            os.getenv("ARES_YOLO_MODEL", "yolov8n.pt"))
-        from ultralytics import YOLO
-        model = YOLO(str(model_path))
+        model = load_yolo_model()
     except Exception as exc:
         yolo_load_error = str(exc)[:200]
         print(f"[Video] YOLO 모델 로드 실패, 분석 영상 사용 불가: {exc}")
@@ -1789,6 +1813,8 @@ class VideoStream:
         self.running = False
         self.yolo_enabled = model is not None
         self.yolo_error = yolo_load_error
+        self.yolo_inference_ms = None
+        self.inference_reported = False
         self.last_frame_at = None
         self.person_present = False
         self.person_missing_frames = 0
@@ -1810,17 +1836,36 @@ class VideoStream:
         print("[Video] 카메라/YOLO worker 시작")
 
     def _open_camera(self):
-        camera = Picamera2()
-        # Picamera2 RGB888 arrays are BGR byte order for OpenCV and Ultralytics.
-        config = camera.create_video_configuration(main={
-            "size": (CAMERA_WIDTH, CAMERA_HEIGHT),
-            "format": "RGB888",
-        })
-        camera.configure(config)
-        camera.start()
+        if CAMERA_BACKEND == "opencv":
+            camera = cv2.VideoCapture(CAMERA_DEVICE, cv2.CAP_V4L2)
+            if not camera.isOpened():
+                camera.release()
+                raise RuntimeError(f"Unable to open USB camera: {CAMERA_DEVICE}")
+            camera.set(
+                cv2.CAP_PROP_FOURCC,
+                cv2.VideoWriter_fourcc(*"MJPG"),
+            )
+            camera.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
+            camera.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
+            camera.set(cv2.CAP_PROP_FPS, CAMERA_FPS)
+            camera.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        else:
+            camera_class = Picamera2
+            if camera_class is None:
+                from picamera2 import Picamera2 as camera_class
+
+            camera = camera_class()
+            # Picamera2 RGB888 arrays are BGR byte order for OpenCV/Ultralytics.
+            config = camera.create_video_configuration(main={
+                "size": (CAMERA_WIDTH, CAMERA_HEIGHT),
+                "format": "RGB888",
+            })
+            camera.configure(config)
+            camera.start()
         self.camera = camera
         self.camera_ready = True
-        print("[Video] 카메라 초기화 완료")
+        device = CAMERA_DEVICE if CAMERA_BACKEND == "opencv" else "libcamera"
+        print(f"[Video] camera ready: backend={CAMERA_BACKEND} device={device}")
 
     def _close_camera(self):
         camera = self.camera
@@ -1828,15 +1873,39 @@ class VideoStream:
         self.camera_ready = False
         if camera is not None:
             try:
-                camera.stop()
+                if CAMERA_BACKEND == "opencv":
+                    camera.release()
+                else:
+                    camera.stop()
             except Exception as exc:
-                print(f"[Video] 카메라 stop 실패: {exc}")
-            try:
-                camera.close()
-            except Exception as exc:
-                print(f"[Video] 카메라 close 실패: {exc}")
+                print(f"[Video] camera stop failed: {exc}")
+            if CAMERA_BACKEND != "opencv":
+                try:
+                    camera.close()
+                except Exception as exc:
+                    print(f"[Video] camera close failed: {exc}")
 
     def _capture_loop(self):
+        try:
+            self._capture_frames()
+        finally:
+            self._close_camera()
+            if YOLO_BACKEND == "hailo" and model is not None:
+                model.close()
+
+    def _infer_people(self, frame):
+        if YOLO_BACKEND == "hailo":
+            return model.infer(frame, confidence=YOLO_CONFIDENCE)
+        result = model(frame, imgsz=YOLO_IMAGE_SIZE, conf=YOLO_CONFIDENCE,
+                       classes=[0], device="cpu", verbose=False)[0]
+        confidences = result.boxes.conf.tolist()
+        classes = result.boxes.cls.tolist()
+        boxes = result.boxes.xyxy.tolist()
+        people = [(*boxes[i], confidences[i]) for i, class_id in enumerate(classes)
+                  if int(class_id) == 0]
+        return result.plot(), people
+
+    def _capture_frames(self):
         while self.running:
             if self.camera is None:
                 try:
@@ -1848,7 +1917,14 @@ class VideoStream:
                     continue
             try:
                 started_at = time.monotonic()
-                frame = self.camera.capture_array()
+                if CAMERA_BACKEND == "opencv":
+                    captured, frame = self.camera.read()
+                    if not captured or frame is None:
+                        raise RuntimeError(
+                            f"Unable to read USB camera frame: {CAMERA_DEVICE}"
+                        )
+                else:
+                    frame = self.camera.capture_array()
                 captured_at = int(time.time() * 1000)
                 capture_position = (
                     robot_motion.position_snapshot() if self.yolo_enabled else None)
@@ -1856,24 +1932,13 @@ class VideoStream:
                     raise RuntimeError(f"예상하지 않은 카메라 프레임 형식: {frame.shape}")
                 annotated_frame = frame
                 detection = None
+                inference_ms = None
                 if self.yolo_enabled:
-                    results = model(
-                        frame,
-                        imgsz=YOLO_IMAGE_SIZE,
-                        conf=YOLO_CONFIDENCE,
-                        classes=[0],
-                        device="cpu",
-                        verbose=False,
-                    )
-                    result = results[0]
-                    annotated_frame = result.plot()
-                    confidences = result.boxes.conf.tolist()
-                    classes = result.boxes.cls.tolist()
-                    people = [i for i, class_id in enumerate(classes)
-                              if int(class_id) == 0]
+                    infer_started = time.monotonic()
+                    annotated_frame, people = self._infer_people(frame)
+                    inference_ms = (time.monotonic() - infer_started) * 1000
                     if people:
-                        best = max(people, key=lambda i: confidences[i])
-                        x1, y1, x2, y2 = result.boxes.xyxy.tolist()[best]
+                        x1, y1, x2, y2, confidence = max(people, key=lambda box: box[4])
                         height, width = frame.shape[:2]
                         x1 = max(0.0, min(float(x1), float(width)))
                         y1 = max(0.0, min(float(y1), float(height)))
@@ -1888,7 +1953,7 @@ class VideoStream:
                                 "x": x1, "y": y1,
                                 "width": x2 - x1, "height": y2 - y1,
                             },
-                            "confidence": confidences[best],
+                            "confidence": confidence,
                         }
                 encoded, buffer = cv2.imencode(
                     '.jpg', annotated_frame,
@@ -1900,9 +1965,14 @@ class VideoStream:
                     self.latest_frame = buffer.tobytes()
                     self.last_frame_at = time.monotonic()
                     self.yolo_error = None
+                    self.yolo_inference_ms = inference_ms
                     self.frame_id += 1
                     self.condition.notify_all()
                 if self.yolo_enabled:
+                    if not self.inference_reported:
+                        print(f"[Video] YOLO first frame: backend={YOLO_BACKEND} "
+                              f"processing_ms={inference_ms:.1f} persons={len(people)}", flush=True)
+                        self.inference_reported = True
                     # Inference on an old capture must not create a fresh alert.
                     if detection and time.time() * 1000 - captured_at > 5000:
                         detection = None
@@ -1918,6 +1988,7 @@ class VideoStream:
                     self.latest_frame = None
                     self.last_frame_at = None
                     self.yolo_error = str(exc)[:200]
+                    self.yolo_inference_ms = None
                     self.condition.notify_all()
                 self._close_camera()
                 print(f"[Video] 프레임/YOLO 처리 실패, 카메라 재연결 예정: {exc}")
@@ -2039,12 +2110,15 @@ def health():
     return {
         "status": "ok" if healthy else "degraded",
         "camera": camera_ready,
+        "cameraBackend": CAMERA_BACKEND,
         "arduino": arduino_ready,
         "mqtt": mqtt_ready,
         "mqttPublishConfirmed": mqtt_publish_ready,
         "videoWorker": video_worker,
         "videoFresh": video_fresh,
         "yolo": video_stream.yolo_enabled,
+        "yoloBackend": YOLO_BACKEND if ENABLE_YOLO else "disabled",
+        "yoloInferenceMs": video_stream.yolo_inference_ms,
         "yoloError": video_stream.yolo_error,
     }
 
